@@ -9,18 +9,28 @@ import java.lang.reflect.Method
 /**
  * ClipBridge 的 LSPosed 增强（libxposed API 102）。
  *
- * 作用域只有 `system`（system_server），这一点是刻意的：
+ * 作用域只有 `system`（system_server）：剪贴板读取限制就是在那里判定的，
+ * 只有在那里调用方包名才作为入参传进来，才能精确地只放行本应用。
  *
- * 剪贴板读取限制是在 system_server 里判定的。AOSP 的
- * `com.android.server.clipboard.ClipboardService.clipboardAccessAllowed(...)`
- * 只放行「拥有焦点的应用 / 默认输入法 / ContentCapture / Autofill /
- * 持 READ_CLIPBOARD_IN_BACKGROUND」，并且**没有 root uid 豁免** ——
- * 所以无论是 su 命令还是 hook 自己的应用进程，都读不到正文。
- * 唯一有效的做法是把这道判定在 system_server 内部改写掉：只有在这里，
- * 调用方的包名才作为参数传进来，可以精确地只放行本应用。
+ * ## 适配范围：Android 12 ~ 17（原生 AOSP 钩点）
  *
- * 顺带做的一件保活：AMS 按包名清理进程时跳过本应用（只匹配本包名，
- * 不影响其他应用；不碰 forceStopPackageLocked，避免妨碍正常卸载）。
+ * 两个钩点在 12~17 上参数位置稳定（已在一台 HyperOS/Android 15 真机的
+ * services.jar 上用 dexdump 核对过）：
+ *
+ * 1. `ClipboardService#clipboardAccessAllowed`
+ *      12/13: (int op, String pkg, String tag, int uid, int userId, boolean shouldNoteOp)
+ *      14+:   (int op, String pkg, String tag, int uid, int userId, int deviceId, boolean shouldNoteOp)
+ *      —— callingPackage 恒为**参数 1**；读操作被它放行，写操作本来就不限制。
+ *      匹配规则：方法名 + 形状（p[0]=int, p[1]=String），不写死参数表；
+ *      实参 1 等于本应用包名 → 直接返回 true，其余调用走原逻辑。
+ *
+ * 2. `ActivityManagerService#killPackageProcessesLSP` / `#killApplicationProcess`
+ *      —— 包名/进程名恒为**参数 0**；命中本应用时跳过清理，返回安全默认值。
+ *      刻意不碰 forceStopPackage：用户从设置「强行停止」与卸载流程都走它。
+ *
+ * 为什么不按 uid 匹配：system_server 里 uid → 包名要再查 PackageManager，
+ * 而包名就是判定函数自己的入参；且 Binder 层的 callingPackage 会被
+ * AppOps.noteOp 按 uid 校验归属，第三方无法伪造我们的包名。
  */
 class ClipBridgeXposedModule : XposedModule() {
 
@@ -40,14 +50,17 @@ class ClipBridgeXposedModule : XposedModule() {
             "com.android.server.ClipboardService",
         )
 
+        private const val CLIPBOARD_METHOD = "clipboardAccessAllowed"
         private const val AMS_CLASS = "com.android.server.am.ActivityManagerService"
+
+        /** 保活相关的进程清理入口（参数 0 是包名/进程名） */
+        private val KILL_METHODS = setOf("killPackageProcessesLSP", "killApplicationProcess")
     }
 
     @Volatile
     private var installed = false
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
-        // 框架已接管，这里只留一条启动痕迹，方便在 LSPosed 日志里确认模块被加载。
         Log.i(TAG, "module loaded")
     }
 
@@ -69,32 +82,34 @@ class ClipBridgeXposedModule : XposedModule() {
                 Log.w(TAG, "class not found: $className")
                 continue
             }
-            // 不同 Android 版本这个方法签名在变（多了 attributionTag / deviceId），
-            // 所以不写死参数表，按方法名全部挂钩，再在回调里按"实参里有没有本包名"判断。
-            type.declaredMethods
-                .filter { it.name == "clipboardAccessAllowed" }
-                .forEach { method ->
+            for (method in type.declaredMethods) {
+                if (method.name != CLIPBOARD_METHOD) continue
+                val p = method.parameterTypes
+                // Android 12~17 两种签名都以 (int op, String callingPackage, …) 开头；
+                // 形状不符说明该 ROM 改了实现，宁可跳过也不盲挂。
+                if (p.size >= 6 && p[0] == Int::class.javaPrimitiveType && p[1] == String::class.java) {
                     if (hookAsAllowForTarget(method)) hooked++
+                } else {
+                    Log.w(
+                        TAG,
+                        "skip unexpected signature ${method.name}(${p.joinToString { it.simpleName }})"
+                    )
                 }
+            }
         }
         if (hooked == 0) {
-            Log.w(TAG, "clipboardAccessAllowed not hooked (ROM 可能改了实现)")
+            Log.w(TAG, "no $CLIPBOARD_METHOD hooked —— 该 ROM 可能改了实现，后台读取保持系统限制")
         } else {
-            Log.i(TAG, "clipboardAccessAllowed hooked: $hooked overload(s)")
+            Log.i(TAG, "clipboard gate hooked: $hooked overload(s)")
         }
     }
 
-    /**
-     * 把 [method] 挂上：实参中出现本应用包名时直接返回 true，否则走原逻辑。
-     *
-     * 只在实参里精确匹配包名，不用 uid —— uid 在 system_server 里还要换算，
-     * 而包名字符串是判定函数自己拿到的入参，最直接也最不容易误伤。
-     */
+    /** 挂上 [method]：参数 1（callingPackage）等于本应用包名时返回 true，否则走原逻辑。 */
     private fun hookAsAllowForTarget(method: Method): Boolean = runCatching {
         method.isAccessible = true
         hook(method).intercept { chain ->
-            val caller = chain.args.firstOrNull { it is String && it in TARGET_PACKAGES } as String?
-            if (caller != null) {
+            val caller = chain.getArg(1) as? String
+            if (caller != null && caller in TARGET_PACKAGES) {
                 true
             } else {
                 chain.proceed()
@@ -102,7 +117,8 @@ class ClipBridgeXposedModule : XposedModule() {
         }
         Log.i(
             TAG,
-            "hooked ${method.declaringClass.simpleName}#${method.name}(${method.parameterTypes.joinToString { it.simpleName }})"
+            "hooked ${method.declaringClass.simpleName}#${method.name}(" +
+                method.parameterTypes.joinToString { it.simpleName } + ")"
         )
         true
     }.getOrElse {
@@ -118,26 +134,28 @@ class ClipBridgeXposedModule : XposedModule() {
             Log.w(TAG, "AMS class not found")
             return
         }
-        // 只截这两类"按包名/进程名杀进程"的入口。
-        // 刻意不碰 forceStopPackageLocked：用户从系统设置里「强行停止」、
-        // 以及卸载流程都会走它，拦住会妨碍正常卸载。
-        val targets = type.declaredMethods.filter {
-            it.name == "killPackageProcessesLSP" || it.name == "killApplicationProcess"
-        }
-        for (method in targets) {
+        for (method in type.declaredMethods) {
+            if (method.name !in KILL_METHODS) continue
+            // 两个方法的参数 0 都是包名/进程名（已在该 ROM services.jar 上核对）
+            if (method.parameterTypes.firstOrNull() != String::class.java) continue
             runCatching {
                 method.isAccessible = true
                 hook(method).intercept { chain ->
-                    val ourProcess = chain.args.any { arg ->
-                        arg is String && (arg == "com.clipbridge.app" || arg.startsWith("com.clipbridge.app:"))
-                    }
-                    if (ourProcess) {
+                    val name = chain.getArg(0) as? String
+                    val ours = name != null &&
+                        TARGET_PACKAGES.any { name == it || name.startsWith("$it:") }
+                    if (ours) {
+                        Log.d(TAG, "skip process cleanup for $name")
                         defaultValue(method.returnType)
                     } else {
                         chain.proceed()
                     }
                 }
-                Log.i(TAG, "keep-alive hooked ${method.name}(${method.parameterTypes.joinToString { it.simpleName }})")
+                Log.i(
+                    TAG,
+                    "keep-alive hooked ${method.name}(" +
+                        method.parameterTypes.joinToString { it.simpleName } + ")"
+                )
             }.onFailure {
                 Log.w(TAG, "keep-alive hook failed ${method.name}", it)
             }

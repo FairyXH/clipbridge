@@ -371,10 +371,14 @@ class ClipboardAccessibilityService : AccessibilityService() {
         // 第一路：直接读系统剪贴板
         val fromClipboard = readClipboardText()
         if (!fromClipboard.isNullOrEmpty()) {
+            // 读取成败必须可观察：后台读取被系统拒绝与"剪贴板为空"外在表现
+            // 完全一样，曾经是排障黑洞。LSPosed 放行与否就看这两行日志。
+            Log.i(TAG, "后台读取剪贴板成功：${fromClipboard.length} 字")
             StatusHolder.addDiag("读到剪贴板：${fromClipboard.length} 字")
             submitIfNew(fromClipboard)
             return
         }
+        Log.w(TAG, "后台读取剪贴板为空或被系统拒绝")
 
         // 第一路半：Root 增强。
         //
