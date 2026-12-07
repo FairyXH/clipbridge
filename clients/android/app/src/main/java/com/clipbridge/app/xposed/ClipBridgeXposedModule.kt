@@ -37,9 +37,6 @@ class ClipBridgeXposedModule : XposedModule() {
     companion object {
         private const val TAG = "ClipBridgeXposed"
 
-        /** 需要放行的包名（release 与 debug 两种后缀） */
-        private val TARGET_PACKAGES = setOf("com.clipbridge.app", "com.clipbridge.app.debug")
-
         /**
          * ClipboardService 的类名。
          * Android 10 起是 com.android.server.clipboard.ClipboardService；
@@ -57,11 +54,31 @@ class ClipBridgeXposedModule : XposedModule() {
         private val KILL_METHODS = setOf("killPackageProcessesLSP", "killApplicationProcess")
     }
 
+    /**
+     * 需要放行的包名，运行时取自本模块 APK 自己（getModuleApplicationInfo）。
+     *
+     * 不写死包名集合的原因：release 与 debug 是两个 applicationId，写死集合会让
+     * release 构建也放行 ".debug" 变体 —— 而第三方完全可以故意安装一个叫
+     * com.clipbridge.app.debug 的应用来蹭这份放行。每个 APK 只认自己的包名，
+     * 白名单面最小。
+     */
+    @Volatile
+    private var targetPackages: Set<String> = emptySet()
+
     @Volatile
     private var installed = false
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
-        Log.i(TAG, "module loaded")
+        targetPackages = setOfNotNull(
+            runCatching { getModuleApplicationInfo().packageName }.getOrNull()
+        )
+        if (targetPackages.isEmpty()) {
+            // 框架没提供自身信息时退回静态集合并大声记录 —— 宁可保守放行两个
+            // 自家变体，也不能让模块静默失效。
+            targetPackages = setOf("com.clipbridge.app", "com.clipbridge.app.debug")
+            Log.w(TAG, "getModuleApplicationInfo 不可用，退回静态包名集合")
+        }
+        Log.i(TAG, "module loaded, target=$targetPackages")
     }
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
@@ -109,7 +126,7 @@ class ClipBridgeXposedModule : XposedModule() {
         method.isAccessible = true
         hook(method).intercept { chain ->
             val caller = chain.getArg(1) as? String
-            if (caller != null && caller in TARGET_PACKAGES) {
+            if (caller != null && caller in targetPackages) {
                 true
             } else {
                 chain.proceed()
@@ -143,7 +160,7 @@ class ClipBridgeXposedModule : XposedModule() {
                 hook(method).intercept { chain ->
                     val name = chain.getArg(0) as? String
                     val ours = name != null &&
-                        TARGET_PACKAGES.any { name == it || name.startsWith("$it:") }
+                        targetPackages.any { name == it || name.startsWith("$it:") }
                     if (ours) {
                         Log.d(TAG, "skip process cleanup for $name")
                         defaultValue(method.returnType)
