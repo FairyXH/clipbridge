@@ -485,7 +485,9 @@ public sealed class SyncOrchestrator : IDisposable
         ClipboardContent? content;
         try
         {
-            content = ClipboardService.ReadCurrent();
+            // 手动触发同样要切到 STA —— 本方法可能在任何上下文里被调用，
+            // 直接在 MTA 线程读剪贴板会拿到 null（见 ClipboardService 的说明）。
+            content = await _sta.InvokeAsync(ClipboardService.ReadCurrent);
         }
         catch (Exception ex)
         {

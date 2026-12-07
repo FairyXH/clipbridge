@@ -26,6 +26,16 @@ public sealed class ClipboardService : IDisposable
 {
     private readonly HashCache _cache;
     private readonly Func<bool> _shouldSync;
+
+    /// <summary>
+    /// 读取剪贴板专用 STA 线程。
+    ///
+    /// WM_CLIPBOARDUPDATE 由 MessageWindow 投递到线程池（MTA），而 WinForms 的
+    /// Clipboard 底层是 OLE，必须在 STA 线程调用。直接在 MTA 上读会拿不到内容
+    /// （ContainsText 恒为 false 或抛 ThreadStateException），表现为"复制了但永不同步"。
+    /// </summary>
+    private readonly StaDispatcher _sta = new();
+
     private MessageWindow? _window;
     private bool _disposed;
 
@@ -80,7 +90,7 @@ public sealed class ClipboardService : IDisposable
     {
         try
         {
-            var existing = ReadClipboard();
+            var existing = _sta.InvokeAsync(ReadClipboard).GetAwaiter().GetResult();
             if (existing is null) return;
 
             _cache.Add(existing.Hash);
@@ -109,7 +119,18 @@ public sealed class ClipboardService : IDisposable
     {
         if (!_shouldSync()) return;
 
-        var content = ReadClipboard();
+        // 该回调来自 MessageWindow 的线程池派发（MTA），而 Clipboard 依赖 OLE，
+        // 必须切到 STA 线程再读；否则会静默拿到 null，看起来像"没有复制"。
+        ClipboardContent? content;
+        try
+        {
+            content = _sta.InvokeAsync(ReadClipboard).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"读取剪贴板失败：{ex.GetType().Name}: {ex.Message}");
+            return;
+        }
         if (content is null) return;
 
         // 哈希已经在缓存里，说明这条内容不属于"当前这一次新操作"：
@@ -180,8 +201,11 @@ public sealed class ClipboardService : IDisposable
                 // 剪贴板被占用，短暂等待后重试
                 Thread.Sleep(60);
             }
-            catch
+            catch (Exception ex)
             {
+                // 不能静默吞掉：这里曾经吃掉 ThreadStateException（非 STA 线程读剪贴板），
+                // 导致"复制了却永远不同步"，而且日志毫无线索，与"剪贴板为空"无法区分。
+                Log.Warn($"读取剪贴板失败：{ex.GetType().Name}: {ex.Message}");
                 return null;
             }
         }
@@ -268,5 +292,6 @@ public sealed class ClipboardService : IDisposable
         if (_disposed) return;
         _disposed = true;
         Stop();
+        _sta.Dispose();
     }
 }
