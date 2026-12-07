@@ -307,7 +307,30 @@ public sealed class SyncOrchestrator : IDisposable
                     // 先写剪贴板（用户最直接的感知方式），再往磁盘留一份。
                     // 注意必须切到 STA 线程：下行事件来自 ThreadPool 的 MTA 线程，
                     // 直接在 MTA 上调 Clipboard 会抛 ThreadStateException。
-                    var ok = await _sta.InvokeAsync(() => ClipboardService.WriteImage(bytes));
+                    // 写入与"补登记本机回读哈希"放在同一个 STA 任务里，避免竞态：
+                    // 写剪贴板会触发 WM_CLIPBOARDUPDATE，监听方的读取任务只能排在当前任务之后，
+                    // 因此在返回前把哈希登记进去，紧接着那一跳才能命中缓存。
+                    var ok = await _sta.InvokeAsync(() =>
+                    {
+                        if (!ClipboardService.WriteImage(bytes)) return false;
+
+                        // 捕获侧会把 DIB 重新编码成 PNG 再算哈希，与发送端的哈希口径不同
+                        // （截图取原始文件字节、剪贴板图取发送端自己的编码结果），只登记
+                        // payload.Hash 挡不住这次回调，内容会被当成"新内容"再上传一次。
+                        // 这里按"本机读回来会算出的哈希"补登记，彻底掐断图片回环。
+                        try
+                        {
+                            using var back = Clipboard.GetImage();
+                            if (back is not null)
+                                _cache.Add(Hashing.Sha256Hex(ClipboardService.EncodePng(back)));
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warn($"登记下行图片哈希失败：{ex.GetType().Name}: {ex.Message}");
+                        }
+
+                        return true;
+                    });
 
                     string? savedPath = null;
                     if (_settings.SaveReceivedImages)

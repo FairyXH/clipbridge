@@ -261,16 +261,26 @@ public sealed class ClipboardService : IDisposable
                 using var image = Image.FromStream(ms);
 
                 // 必须复制一份交给剪贴板：Image.FromStream 的流不能被提前释放。
-                // ⚠️ 这个 Bitmap 不能 using —— SetDataObject(copy: true) 会自己
-                // 持有它并负责销毁；在这里提前 Dispose 会导致剪贴板拿到已释放的位图
-                // （粘贴时表现为空白或抛异常）。
+                //
+                // ⚠️ 这个 Bitmap 用完必须 Dispose。曾经这里相信了"SetDataObject(copy: true)
+                // 会接管并销毁传入对象"，于是从不释放 —— 但 copy:true 只是调用
+                // OleFlushClipboard 把数据刷进剪贴板共享内存，并不接管托管对象的生命周期；
+                // System.Drawing.Bitmap 没有终结器，native GDI+ 资源只能靠显式 Dispose。
+                // 结果就是每收到一张图泄漏一份位图 + 一个 GDI 句柄（1080p 约 8MB），
+                // 进程不退就一直涨。flush 之后数据已经复制走，此处 Dispose 是安全的。
                 var bitmap = new Bitmap(image);
+                try
+                {
+                    var data = new DataObject();
+                    data.SetData(DataFormats.Bitmap, true, bitmap);
 
-                var data = new DataObject();
-                data.SetData(DataFormats.Bitmap, true, bitmap);
-
-                Clipboard.SetDataObject(data, copy: true, retryTimes: 3, retryDelay: 50);
-                return true;
+                    Clipboard.SetDataObject(data, copy: true, retryTimes: 3, retryDelay: 50);
+                    return true;
+                }
+                finally
+                {
+                    bitmap.Dispose();
+                }
             }
             catch (ExternalException)
             {
