@@ -1,12 +1,32 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// 签名配置走仓库外的 keystore.properties（已被 .gitignore 忽略），密码不进版本库；
+// 文件不存在时 release 产出未签名 APK，只影响本地发布构建，不影响 debug。
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
 android {
     namespace = "com.clipbridge.app"
     compileSdk = 35
+
+    signingConfigs {
+        if (keystoreProps.getProperty("storeFile") != null) {
+            create("release") {
+                storeFile = file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
 
     defaultConfig {
         applicationId = "com.clipbridge.app"
@@ -25,6 +45,11 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // 关闭 minify：LSPosed 模块入口类靠 META-INF/xposed/java_init.list 按名反射加载，
+            // 一旦启用混淆必须补 proguard keep 规则，现阶段没有必要。
+            if (keystoreProps.getProperty("storeFile") != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"

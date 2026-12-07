@@ -67,3 +67,6 @@ deploy/docker/acme-credentials.*
 # 证书与 acme.sh 状态目录（容器内 ACME 模式下产生在宿主机上时）
 deploy/docker/certs/
 deploy/docker/acme-state/
+
+# Android 签名密钥配置（含密码，禁止入库）
+clients/android/keystore.properties
