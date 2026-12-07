@@ -759,6 +759,36 @@ private fun SettingsScreen(
             },
         )
 
+        SectionDivider()
+
+        // ---------- LSPosed ----------
+        SectionTitle("LSPosed 模块")
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "本应用同时是一个 LSPosed 模块（libxposed API 102），作用域只需勾选「系统框架」。\n" +
+                "启用后，system_server 里那道剪贴板读取判定会只对本应用放行，" +
+                "后台也能读到正文；按包名清理进程时也会跳过本应用。\n" +
+                "未安装 LSPosed、或没勾选「系统框架」时，这部分不生效，也不影响其它功能。",
+            style = MaterialTheme.typography.bodySmall
+        )
+        Spacer(Modifier.height(8.dp))
+        ActionRow(
+            title = "打开 LSPosed 管理器",
+            subtitle = "在「模块」里启用 ClipBridge → 作用域勾选「系统框架」→ 重启手机",
+            subtitleColor = null,
+            actionLabel = "去设置",
+            onAction = {
+                val ctx = state.context
+                val intent = ctx.packageManager.getLaunchIntentForPackage("org.lsposed.manager")
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(intent)
+                } else {
+                    state.message = "未找到 LSPosed 管理器，请先安装 LSPosed"
+                }
+            },
+        )
+
         // 电池优化：不进白名单的话，Doze 会静默掐掉后台网络，
         // 表现是"手机放一会儿就收不到东西"，而且没有任何报错。
         ActionRow(

@@ -64,4 +64,9 @@ dependencies {
     // ---- 网络（JSON 用 Android 内置 org.json，不引入额外序列化库）----
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // ---- LSPosed 模块（libxposed API 102）----
+    // compileOnly：运行时由 LSPosed 框架提供该类，不能打进 APK，
+    // 否则在没装 LSPosed 的机器上会因类冲突导致模块加载失败。
+    compileOnly("io.github.libxposed:api:102.0.0")
 }
