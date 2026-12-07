@@ -57,6 +57,7 @@ import com.clipbridge.app.data.StatusHolder
 import com.clipbridge.app.service.ClipClient
 import com.clipbridge.app.service.ClipboardAccessibilityService
 import com.clipbridge.app.service.KeepAlive
+import com.clipbridge.app.service.RootClipboard
 import com.clipbridge.app.service.ScreenshotWatcher
 import com.clipbridge.app.service.SyncEngine
 import com.clipbridge.app.service.SyncService
@@ -156,6 +157,7 @@ private class AppState(val context: Context, val scope: CoroutineScope) {
 
     // ---- 开关 ----
     var bgProtect by mutableStateOf(Prefs.isBackgroundProtectEnabled(context))
+    var rootMode by mutableStateOf(Prefs.isRootModeEnabled(context))
     var screenshotSync by mutableStateOf(
         Prefs.isScreenshotSyncEnabled(context) && ScreenshotWatcher.hasPermission(context)
     )
@@ -709,6 +711,50 @@ private fun SettingsScreen(
                     SyncService.stop(state.context)
                     KeepAlive.cancelWatchdog(state.context)
                     state.message = "后台保护已关闭"
+                }
+            },
+        )
+
+        SectionDivider()
+
+        // ---------- Root 增强读取 ----------
+        SectionTitle("Root 增强读取")
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Android 10 起，后台应用读不到剪贴板正文：系统只放行「拥有焦点的应用」" +
+                "或「默认输入法」，AOSP 也**没有**给 root 开豁免 —— 所以这不是提权绕过。\n" +
+                "打开后只是额外用 root 试两条旁路：\n" +
+                "· appops 放行 READ_CLIPBOARD（部分厂商 ROM 认这个开关，最可能生效）\n" +
+                "· cmd clipboard get / 旧版 content://clipboard\n" +
+                "两条都不可用时，行为与不开启完全一致，仍走「选中内容」回退，" +
+                "诊断里会写明结果。",
+            style = MaterialTheme.typography.bodySmall
+        )
+        Spacer(Modifier.height(8.dp))
+        SwitchRow(
+            title = "启用 Root 增强读取",
+            subtitle = if (state.rootMode)
+                "已开启 —— 复制一次后可在下方诊断里看命中了哪条旁路"
+            else
+                "已关闭 —— 仅使用无障碍事件与选中内容回退",
+            subtitleColor = if (state.rootMode) OK_GREEN else null,
+            checked = state.rootMode,
+            onCheckedChange = { value ->
+                state.rootMode = value
+                Prefs.setRootMode(state.context, value)
+                RootClipboard.resetAvailabilityCache()
+                if (value) {
+                    val app = state.context.applicationContext
+                    Thread {
+                        RootClipboard.primeAppOps(app)
+                        val ok = RootClipboard.isAvailable()
+                        StatusHolder.addDiag(
+                            if (ok) "Root 模式：su 可用" else "Root 模式：su 不可用（未授权或未 root）"
+                        )
+                    }.start()
+                    state.message = "已开启 Root 增强，复制一次后看诊断结果"
+                } else {
+                    state.message = "Root 增强已关闭"
                 }
             },
         )

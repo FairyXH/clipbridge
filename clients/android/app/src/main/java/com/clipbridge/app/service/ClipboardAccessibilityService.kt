@@ -158,6 +158,13 @@ class ClipboardAccessibilityService : AccessibilityService() {
         // 截图上行（可选功能）。放在无障碍服务里启动，好处是它的生命周期
         // 跟着服务走 —— 服务在，监听就在，不需要额外的保活手段。
         applyScreenshotPref()
+
+        // Root 增强：放行 appops 只做一次，且必须放到后台线程 ——
+        // su 首次授权会弹窗，在主线程里等会直接 ANR。
+        if (Prefs.isRootModeEnabled(applicationContext)) {
+            val app = applicationContext
+            Thread { RootClipboard.primeAppOps(app) }.start()
+        }
     }
 
     /** 按当前配置启动/停止截图监听。用户改开关、或服务刚连上时都会走到这里。 */
@@ -367,6 +374,20 @@ class ClipboardAccessibilityService : AccessibilityService() {
             StatusHolder.addDiag("读到剪贴板：${fromClipboard.length} 字")
             submitIfNew(fromClipboard)
             return
+        }
+
+        // 第一路半：Root 增强。
+        //
+        // 注意这不是"提权绕过"——AOSP 的 clipboardAccessAllowed 里没有 root uid 豁免，
+        // 详见 RootClipboard 的类注释。这里只是把 root 环境下可能存在的命令层旁路
+        // （appops 放行 / cmd clipboard get / 旧 provider）试一遍，拿到就用。
+        if (Prefs.isRootModeEnabled(this)) {
+            val rootRead = RootClipboard.readText()
+            if (rootRead != null) {
+                StatusHolder.addDiag("Root 读取命中（${rootRead.method}）：${rootRead.text.length} 字")
+                submitIfNew(rootRead.text)
+                return
+            }
         }
 
         // 第二路：读不到剪贴板时，用"选中内容"作为本次复制的内容。

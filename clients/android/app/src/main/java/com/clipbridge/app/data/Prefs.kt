@@ -16,6 +16,7 @@ object Prefs {
     private const val KEY_PAIR_CODE = "pair_code"
     private const val KEY_BG_PROTECT = "background_protect"
     private const val KEY_SCREENSHOT = "screenshot_sync"
+    private const val KEY_ROOT_MODE = "root_clipboard"
     private const val KEY_DIAG_MAX = "diag_max"
     private const val KEY_DIAG_TTL_MIN = "diag_ttl_minutes"
 
@@ -82,6 +83,28 @@ object Prefs {
 
     fun setScreenshotSync(ctx: Context, enabled: Boolean) {
         sp(ctx).edit().putBoolean(KEY_SCREENSHOT, enabled).apply()
+    }
+
+    /**
+     * 是否启用「Root 增强读取」。
+     *
+     * ⚠️ 这不是"提权绕过"。Android 10+ 的剪贴板读取限制由 system_server 按
+     * 「调用方 uid 是否拥有焦点 / 是否默认输入法 / 是否持有
+     * READ_CLIPBOARD_IN_BACKGROUND」判定，AOSP 里**没有** root uid 豁免 ——
+     * 以 root 身份另起一个进程同样读不到正文。
+     *
+     * 打开后 App 会用 root 做两件不改系统分区的事：
+     *   1. 尝试 `appops set <包名> READ_CLIPBOARD allow`。部分 OEM 用 appops 做门控，
+     *      放行之后应用自身那次普通读取就能成功 —— 这是最有可能真正生效的一条；
+     *   2. 普通读取失败后再走命令层旁路（`cmd clipboard get`、旧的
+     *      `content://clipboard` provider），能拿到就用，拿不到仍走原有回退。
+     *
+     * 默认关闭：没有 root 的机器打开只会白跑一次 su。
+     */
+    fun isRootModeEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_ROOT_MODE, false)
+
+    fun setRootMode(ctx: Context, enabled: Boolean) {
+        sp(ctx).edit().putBoolean(KEY_ROOT_MODE, enabled).apply()
     }
 
     // ---------- 诊断记录：条数与保留时长可配 ----------
