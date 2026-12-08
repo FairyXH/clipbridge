@@ -3,6 +3,7 @@ package com.clipbridge.app.xposed
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.os.Binder
 import android.os.SystemClock
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
@@ -309,6 +310,12 @@ class ClipBridgeXposedModule : XposedModule() {
      * 入口在 `SyncService.onStartCommand`，那里第一件事就是 `startForeground`，
      * 满足 5 秒内转前台的硬要求。
      *
+     * **必须清除 Binder 调用方身份**：拦截点执行时 Binder 线程上还是原写入方
+     * 的 uid（实测出现过双开空间的 uid）。带着它去 `startService`，AMS 会按
+     * 该 uid 做跨 user 校验并直接报 "not found"（对无权跨 user 的调用方刻意
+     * 混淆成组件不存在）。先 `clearCallingIdentity` 让调用以 system_server
+     * 自己的身份执行，投递与开机信标才能到达。
+     *
      * @param force true 表示无视节流（开机信标必须立刻送达）
      * @return 是否至少有一种方式启动成功
      */
@@ -326,18 +333,23 @@ class ClipBridgeXposedModule : XposedModule() {
             .setClassName(pkg, "$pkg$SERVICE_CLASS_SUFFIX")
             .putExtra(extraKey, extraValue)
 
-        val plain = runCatching { ctx.startService(intent) }.isSuccess
-        if (plain) {
-            Log.d(TAG, "已 startService 投递 $extraKey")
-            return true
+        val token = Binder.clearCallingIdentity()
+        try {
+            val plain = runCatching { ctx.startService(intent) }.isSuccess
+            if (plain) {
+                Log.d(TAG, "已 startService 投递 $extraKey")
+                return true
+            }
+            val fgs = runCatching { ctx.startForegroundService(intent) }.isSuccess
+            if (fgs) {
+                Log.d(TAG, "已 startForegroundService 投递 $extraKey")
+            } else {
+                Log.w(TAG, "投递 $extraKey 失败：startService 与 startForegroundService 均被拒绝")
+            }
+            return fgs
+        } finally {
+            Binder.restoreCallingIdentity(token)
         }
-        val fgs = runCatching { ctx.startForegroundService(intent) }.isSuccess
-        if (fgs) {
-            Log.d(TAG, "已 startForegroundService 投递 $extraKey")
-        } else {
-            Log.w(TAG, "投递 $extraKey 失败：startService 与 startForegroundService 均被拒绝")
-        }
-        return fgs
     }
 
     private fun systemContext(): Context? = runCatching {
