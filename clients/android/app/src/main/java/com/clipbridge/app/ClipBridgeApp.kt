@@ -4,6 +4,7 @@ import android.app.Application
 import com.clipbridge.app.data.Prefs
 import com.clipbridge.app.data.StatusHolder
 import com.clipbridge.app.service.KeepAlive
+import com.clipbridge.app.service.ModuleStatus
 
 /**
  * Application 入口。
@@ -36,5 +37,11 @@ class ClipBridgeApp : Application() {
             // 否则它会每 5 分钟白白唤醒一次做无用功。
             KeepAlive.cancelWatchdog(ctx)
         }
+
+        // LSPosed 模块：初始化激活检测。
+        // 全进程只能有一处 XposedServiceHelper.registerListener（该 helper 内部
+        // 只有一个 listener 字段，后注册会覆盖先注册），所以放在这里统一注册，
+        // 设置页只读它的 StateFlow。
+        ModuleStatus.init(ctx)
     }
 }

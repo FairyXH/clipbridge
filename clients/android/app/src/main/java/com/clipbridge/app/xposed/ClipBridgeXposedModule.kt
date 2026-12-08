@@ -1,10 +1,17 @@
 package com.clipbridge.app.xposed
 
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.os.SystemClock
 import android.util.Log
+import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.lang.reflect.Method
+import java.security.MessageDigest
+import org.json.JSONObject
 
 /**
  * ClipBridge 的 LSPosed 增强（libxposed API 102）。
@@ -31,6 +38,14 @@ import java.lang.reflect.Method
  * 为什么不按 uid 匹配：system_server 里 uid → 包名要再查 PackageManager，
  * 而包名就是判定函数自己的入参；且 Binder 层的 callingPackage 会被
  * AppOps.noteOp 按 uid 校验归属，第三方无法伪造我们的包名。
+ *
+ * ## Hook → App 的投递方式
+ *
+ * 用一次定向 `startService`，把内容放进 Intent extra。理由是它同时完成
+ * 两件事：传数据 + 把可能已经不在的进程拉起来。没有用广播（会多出一个
+ * 可被 ROOT 检测观察的系统事件），也没有用 libxposed 的 remote
+ * preferences（它的 binder 由本应用自己的 `XposedProvider` 接收，落在
+ * **应用进程**，system_server 里的 Hook 写了也未必到得了）。
  */
 class ClipBridgeXposedModule : XposedModule() {
 
@@ -52,6 +67,28 @@ class ClipBridgeXposedModule : XposedModule() {
 
         /** 保活相关的进程清理入口（参数 0 是包名/进程名） */
         private val KILL_METHODS = setOf("killPackageProcessesLSP", "killApplicationProcess")
+
+        // ---------- Hook → App 的 Intent 约定 ----------
+        // 必须与 SyncService.EXTRA_HOOK_CLIP / EXTRA_HOOK_BOOT 逐字一致。
+
+        private const val EXTRA_HOOK_CLIP = "com.clipbridge.app.extra.HOOK_CLIP"
+        private const val EXTRA_HOOK_BOOT = "com.clipbridge.app.extra.HOOK_BOOT"
+
+        private const val SERVICE_CLASS_SUFFIX = ".service.SyncService"
+
+        /**
+         * 超过该长度的文本不内联进 Intent，只发标记让 App 自行读取。
+         *
+         * 上限来自 Binder 事务：String extra 按 UTF-16 序列化（2 字节/字符），
+         * 而单个事务约 1MB。10 万字符 ≈ 200KB，留足余量。
+         */
+        private const val INLINE_TEXT_LIMIT = 100_000
+
+        /** 一次写入会经过多个 internal 重载，同哈希短窗口内只推一次 */
+        private const val WRITE_DEDUPE_MS = 1_500L
+
+        /** 拉起/投递的最小间隔，避免连续复制把系统进程拖成忙等 */
+        private const val SERVICE_START_MIN_INTERVAL_MS = 1_000L
     }
 
     /**
@@ -68,6 +105,25 @@ class ClipBridgeXposedModule : XposedModule() {
     @Volatile
     private var installed = false
 
+    @Volatile
+    private var lastPushedHash = ""
+
+    @Volatile
+    private var lastPushedAt = 0L
+
+    @Volatile
+    private var lastServiceStartAt = 0L
+
+    /** 实际挂上的钩子数量，进开机信标 —— 0 说明钩点没匹配上 */
+    @Volatile
+    private var gateHooks = 0
+
+    @Volatile
+    private var writeHooks = 0
+
+    @Volatile
+    private var keepAliveHooks = 0
+
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         targetPackages = setOfNotNull(
             runCatching { getModuleApplicationInfo().packageName }.getOrNull()
@@ -78,20 +134,36 @@ class ClipBridgeXposedModule : XposedModule() {
             targetPackages = setOf("com.clipbridge.app", "com.clipbridge.app.debug")
             Log.w(TAG, "getModuleApplicationInfo 不可用，退回静态包名集合")
         }
-        Log.i(TAG, "module loaded, target=$targetPackages")
+        Log.i(
+            TAG,
+            "module loaded in ${param.processName} (systemServer=${param.isSystemServer}), " +
+                "target=$targetPackages"
+        )
     }
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         if (installed) return
         installed = true
         val loader = param.classLoader
-        hookClipboardAccess(loader)
-        hookProcessKeepAlive(loader)
+
+        gateHooks = hookClipboardAccess(loader)
+        writeHooks = hookClipboardWrites(loader)
+        keepAliveHooks = hookProcessKeepAlive(loader)
+
+        Log.i(
+            TAG,
+            "hooks installed: gate=$gateHooks write=$writeHooks keepAlive=$keepAliveHooks"
+        )
+
+        // 开机信标：让 App 侧能确认「本次开机 system_server 里确实装上了钩子」，
+        // 而不只是「LSPosed 认得这个模块」。顺带把 App 进程拉起来。
+        deliver(EXTRA_HOOK_BOOT, buildBeacon(), force = true)
     }
 
     // ---------- 剪贴板：按包名放行读取 ----------
 
-    private fun hookClipboardAccess(loader: ClassLoader) {
+    /** @return 实际挂上的重载数量 */
+    private fun hookClipboardAccess(loader: ClassLoader): Int {
         var hooked = 0
         for (className in CLIPBOARD_SERVICE_CLASSES) {
             val type = runCatching { Class.forName(className, false, loader) }.getOrNull()
@@ -119,6 +191,7 @@ class ClipBridgeXposedModule : XposedModule() {
         } else {
             Log.i(TAG, "clipboard gate hooked: $hooked overload(s)")
         }
+        return hooked
     }
 
     /** 挂上 [method]：参数 1（callingPackage）等于本应用包名时返回 true，否则走原逻辑。 */
@@ -143,19 +216,159 @@ class ClipBridgeXposedModule : XposedModule() {
         false
     }
 
+    // ---------- 直推：捕获剪贴板写入 → Intent 投递 ----------
+
+    /**
+     * 挂 `setPrimaryClipInternalLocked` 的所有重载（Android 12~17 均存在，
+     * 参数 12/13 之前为 (ClipData, int, String)，14+ 起首参多了 per-user
+     * Clipboard 持有对象）。它是所有写入路径的汇合点：普通应用写入、
+     * 系统内部写入、以及我们自己的下行写入都会经过。
+     *
+     * @return 实际挂上的重载数量
+     */
+    private fun hookClipboardWrites(loader: ClassLoader): Int {
+        var hooked = 0
+        for (className in CLIPBOARD_SERVICE_CLASSES) {
+            val type = runCatching { Class.forName(className, false, loader) }.getOrNull() ?: continue
+            for (method in type.declaredMethods) {
+                if (method.name != "setPrimaryClipInternalLocked") continue
+                if (method.parameterTypes.none { it == ClipData::class.java }) continue
+                val ok = runCatching {
+                    method.isAccessible = true
+                    hook(method).intercept { chain ->
+                        val result = chain.proceed()
+                        runCatching { onClipboardWritten(chain) }
+                            .onFailure { Log.w(TAG, "直推处理失败", it) }
+                        result
+                    }
+                    Log.i(
+                        TAG,
+                        "clipboard write hooked ${method.name}(" +
+                            method.parameterTypes.joinToString { it.simpleName } + ")"
+                    )
+                    true
+                }.getOrElse {
+                    Log.w(TAG, "write hook failed ${method.name}", it)
+                    false
+                }
+                if (ok) hooked++
+            }
+        }
+        return hooked
+    }
+
+    /** 一次写入完成后的直推：取文本 → 组装载荷 → 投递给 App */
+    private fun onClipboardWritten(chain: XposedInterface.Chain) {
+        val clip = chain.args.filterIsInstance<ClipData>().firstOrNull() ?: return
+        val text = extractText(clip) ?: return
+        val hash = sha256Hex(text)
+
+        // 同一次写入会先后经过多个 internal 重载；短窗口内同哈希只推一次
+        val now = SystemClock.elapsedRealtime()
+        if (hash == lastPushedHash && now - lastPushedAt < WRITE_DEDUPE_MS) return
+        lastPushedHash = hash
+        lastPushedAt = now
+
+        val inline = text.length <= INLINE_TEXT_LIMIT
+        val payload = JSONObject().apply {
+            put("msgId", hash.take(16))
+            put("ts", System.currentTimeMillis())
+            put("hash", hash)
+            put("size", text.length)
+            if (inline) put("text", text)
+        }.toString()
+
+        val delivered = deliver(EXTRA_HOOK_CLIP, payload, force = false)
+        Log.i(
+            TAG,
+            "clip captured: ${text.length} 字 hash=${hash.take(12)}… " +
+                (if (inline) "inline" else "marker-only(过大)") +
+                ", delivered=$delivered"
+        )
+    }
+
+    /** 只认真正的文本条目；URI/图片条目走 App 原有的留档路径，不经直推 */
+    private fun extractText(clip: ClipData): String? = runCatching {
+        if (clip.itemCount == 0) return null
+        val item = clip.getItemAt(0)
+        if (item.uri != null) return null
+        item.text?.toString()?.takeIf { it.isNotEmpty() }
+    }.getOrNull()
+
+    private fun buildBeacon(): String = JSONObject().apply {
+        put("ts", System.currentTimeMillis())
+        put("hooks", gateHooks + writeHooks + keepAliveHooks)
+        put("api", 102)
+    }.toString()
+
+    /**
+     * 用 system uid 从 system_server 拉起本应用的服务并投递载荷。
+     *
+     * 两种启动方式都试：普通 `startService` 不需要前台身份，失败代价最小；
+     * 被 ROM 拒绝时退回 `startForegroundService` —— [EXTRA_HOOK_CLIP] 的处理
+     * 入口在 `SyncService.onStartCommand`，那里第一件事就是 `startForeground`，
+     * 满足 5 秒内转前台的硬要求。
+     *
+     * @param force true 表示无视节流（开机信标必须立刻送达）
+     * @return 是否至少有一种方式启动成功
+     */
+    private fun deliver(extraKey: String, extraValue: String, force: Boolean): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastServiceStartAt < SERVICE_START_MIN_INTERVAL_MS) return false
+        lastServiceStartAt = now
+
+        val ctx = systemContext() ?: run {
+            Log.w(TAG, "拿不到 systemContext，无法拉起 App")
+            return false
+        }
+        val pkg = targetPackages.firstOrNull() ?: return false
+        val intent = Intent()
+            .setClassName(pkg, "$pkg$SERVICE_CLASS_SUFFIX")
+            .putExtra(extraKey, extraValue)
+
+        val plain = runCatching { ctx.startService(intent) }.isSuccess
+        if (plain) {
+            Log.d(TAG, "已 startService 投递 $extraKey")
+            return true
+        }
+        val fgs = runCatching { ctx.startForegroundService(intent) }.isSuccess
+        if (fgs) {
+            Log.d(TAG, "已 startForegroundService 投递 $extraKey")
+        } else {
+            Log.w(TAG, "投递 $extraKey 失败：startService 与 startForegroundService 均被拒绝")
+        }
+        return fgs
+    }
+
+    private fun systemContext(): Context? = runCatching {
+        val at = Class.forName("android.app.ActivityThread")
+            .getMethod("currentActivityThread").invoke(null) ?: return null
+        Class.forName("android.app.ActivityThread")
+            .getMethod("getSystemContext").invoke(at) as Context
+    }.getOrNull()
+
+    private fun sha256Hex(text: String): String {
+        val d = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return d.joinToString("") { "%02x".format(it) }
+    }
+
     // ---------- 保活：按包名清理进程时跳过本应用 ----------
 
-    private fun hookProcessKeepAlive(loader: ClassLoader) {
+    /**
+     * @return 实际挂上的方法数量
+     */
+    private fun hookProcessKeepAlive(loader: ClassLoader): Int {
         val type = runCatching { Class.forName(AMS_CLASS, false, loader) }.getOrNull()
         if (type == null) {
             Log.w(TAG, "AMS class not found")
-            return
+            return 0
         }
+        var hooked = 0
         for (method in type.declaredMethods) {
             if (method.name !in KILL_METHODS) continue
             // 两个方法的参数 0 都是包名/进程名（已在该 ROM services.jar 上核对）
             if (method.parameterTypes.firstOrNull() != String::class.java) continue
-            runCatching {
+            val ok = runCatching {
                 method.isAccessible = true
                 hook(method).intercept { chain ->
                     val name = chain.getArg(0) as? String
@@ -173,10 +386,14 @@ class ClipBridgeXposedModule : XposedModule() {
                     "keep-alive hooked ${method.name}(" +
                         method.parameterTypes.joinToString { it.simpleName } + ")"
                 )
-            }.onFailure {
+                true
+            }.getOrElse {
                 Log.w(TAG, "keep-alive hook failed ${method.name}", it)
+                false
             }
+            if (ok) hooked++
         }
+        return hooked
     }
 
     /** 跳过原方法时，按返回类型给出一个安全的默认值 */

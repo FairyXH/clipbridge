@@ -17,6 +17,10 @@ object Prefs {
     private const val KEY_BG_PROTECT = "background_protect"
     private const val KEY_SCREENSHOT = "screenshot_sync"
     private const val KEY_ROOT_MODE = "root_clipboard"
+    private const val KEY_DIRECT_POLL = "lsposed_direct_poll"
+    private const val KEY_HOOK_BOOT_TS = "hook_boot_ts"
+    private const val KEY_HOOK_BOOT_HOOKS = "hook_boot_hooks"
+    private const val KEY_HOOK_BOOT_API = "hook_boot_api"
     private const val KEY_DIAG_MAX = "diag_max"
     private const val KEY_DIAG_TTL_MIN = "diag_ttl_minutes"
 
@@ -106,6 +110,43 @@ object Prefs {
     fun setRootMode(ctx: Context, enabled: Boolean) {
         sp(ctx).edit().putBoolean(KEY_ROOT_MODE, enabled).apply()
     }
+
+    /**
+     * 是否启用「LSPosed 直读轮询」：前台服务每 2.5s 后台读一次剪贴板，
+     * 读到新内容直接上行 —— 不依赖无障碍服务的监听器。
+     *
+     * 默认开启：装了 LSPosed 模块（作用域含本应用）的机器上这是最可靠的上行路径；
+     * 没装模块的机器上后台读取会被系统拒绝，轮询只是空转（读取调用很轻），
+     * 关掉即可。
+     */
+    fun isDirectPollEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_DIRECT_POLL, true)
+
+    fun setDirectPoll(ctx: Context, enabled: Boolean) {
+        sp(ctx).edit().putBoolean(KEY_DIRECT_POLL, enabled).apply()
+    }
+
+    // ---------- LSPosed Hook 开机信标 ----------
+    //
+    // Hook（system_server）每次注入成功后会主动拉起本应用的服务并带上一个信标，
+    // 这里落盘保存最后一次收到的内容。
+    //
+    // 为什么要落盘而不是只放在内存里：信标可能在 App 界面完全没起来时到达
+    // （开机、进程被系统层拉起），如果只存内存，用户打开设置页时就已经丢了，
+    // 界面上永远显示"未激活"。
+
+    fun setHookBoot(ctx: Context, ts: Long, hooks: Int, api: Int) {
+        sp(ctx).edit()
+            .putLong(KEY_HOOK_BOOT_TS, ts)
+            .putInt(KEY_HOOK_BOOT_HOOKS, hooks)
+            .putInt(KEY_HOOK_BOOT_API, api)
+            .apply()
+    }
+
+    fun hookBootTs(ctx: Context): Long = sp(ctx).getLong(KEY_HOOK_BOOT_TS, 0L)
+
+    fun hookBootHooks(ctx: Context): Int = sp(ctx).getInt(KEY_HOOK_BOOT_HOOKS, 0)
+
+    fun hookBootApi(ctx: Context): Int = sp(ctx).getInt(KEY_HOOK_BOOT_API, 0)
 
     // ---------- 诊断记录：条数与保留时长可配 ----------
 

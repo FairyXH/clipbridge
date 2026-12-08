@@ -57,6 +57,7 @@ import com.clipbridge.app.data.StatusHolder
 import com.clipbridge.app.service.ClipClient
 import com.clipbridge.app.service.ClipboardAccessibilityService
 import com.clipbridge.app.service.KeepAlive
+import com.clipbridge.app.service.ModuleStatus
 import com.clipbridge.app.service.RootClipboard
 import com.clipbridge.app.service.ScreenshotWatcher
 import com.clipbridge.app.service.SyncEngine
@@ -158,6 +159,7 @@ private class AppState(val context: Context, val scope: CoroutineScope) {
     // ---- 开关 ----
     var bgProtect by mutableStateOf(Prefs.isBackgroundProtectEnabled(context))
     var rootMode by mutableStateOf(Prefs.isRootModeEnabled(context))
+    var directPoll by mutableStateOf(Prefs.isDirectPollEnabled(context))
     var screenshotSync by mutableStateOf(
         Prefs.isScreenshotSyncEnabled(context) && ScreenshotWatcher.hasPermission(context)
     )
@@ -526,6 +528,9 @@ private fun SettingsScreen(
     requestNotificationPermission: () -> Unit,
     screenshotPermLauncher: androidx.activity.result.ActivityResultLauncher<String>,
 ) {
+    // 激活检测：由 ClipBridgeApp 里统一注册的 ModuleStatus 提供，这里只读。
+    val moduleStatus by ModuleStatus.state.collectAsState()
+
     Column(
         Modifier
             .fillMaxSize()
@@ -772,19 +777,44 @@ private fun SettingsScreen(
             style = MaterialTheme.typography.bodySmall
         )
         Spacer(Modifier.height(8.dp))
+        ModuleStatusCard(
+            module = moduleStatus,
+            onRefresh = {
+                ModuleStatus.refresh(state.context)
+                state.message = "已刷新模块状态"
+            },
+            onOpenManager = { openLsposedManager(state) },
+        )
+
+        Spacer(Modifier.height(4.dp))
         ActionRow(
             title = "打开 LSPosed 管理器",
             subtitle = "在「模块」里启用 ClipBridge → 作用域勾选「系统框架」→ 重启手机",
             subtitleColor = null,
             actionLabel = "去设置",
-            onAction = {
-                val ctx = state.context
-                val intent = ctx.packageManager.getLaunchIntentForPackage("org.lsposed.manager")
-                if (intent != null) {
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    ctx.startActivity(intent)
+            onAction = { openLsposedManager(state) },
+        )
+
+        Spacer(Modifier.height(8.dp))
+        SwitchRow(
+            title = "LSPosed 直读轮询",
+            subtitle = if (state.directPoll)
+                "已开启 —— 后台服务每 2.5 秒直读一次剪贴板，读到新内容直接上行。" +
+                    "无障碍服务失效时它就是唯一的上行路径；两者同时活着时以先触发者为准，不会重复。"
+            else
+                "已关闭 —— 上行只依赖无障碍监听器。" +
+                    "没装 LSPosed 模块的机器上轮询读不到内容（后台读取被系统拒绝），关掉可以省一点电。",
+            subtitleColor = if (state.directPoll) OK_GREEN else null,
+            checked = state.directPoll,
+            onCheckedChange = { value ->
+                state.directPoll = value
+                Prefs.setDirectPoll(state.context, value)
+                // 立即生效：重新拉起前台服务，onStartCommand 会按新开关重启轮询
+                if (Prefs.isBackgroundProtectEnabled(state.context) && Prefs.hasToken(state.context)) {
+                    SyncService.start(state.context)
+                    state.message = if (value) "直读轮询已开启" else "直读轮询已关闭"
                 } else {
-                    state.message = "未找到 LSPosed 管理器，请先安装 LSPosed"
+                    state.message = "已保存，配对并开启后台保护后生效"
                 }
             },
         )
@@ -971,6 +1001,110 @@ private fun ActionRow(
             )
         }
         TextButton(onClick = onAction) { Text(actionLabel) }
+    }
+}
+
+/**
+ * 打开 LSPosed 管理器。
+ *
+ * 用 `getLaunchIntentForPackage` 而不是写死 Activity 名：管理器的入口 Activity
+ * 在不同版本/不同分支里改过好几次，按包名取启动 Intent 才不会被版本变化打断。
+ */
+private fun openLsposedManager(state: AppState) {
+    val ctx = state.context
+    val intent = ctx.packageManager.getLaunchIntentForPackage("org.lsposed.manager")
+    if (intent != null) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(intent)
+    } else {
+        state.message = "未找到 LSPosed 管理器，请先安装 LSPosed"
+    }
+}
+
+/**
+ * 模块激活状态卡片。
+ *
+ * 两路信号合起来判定（详见 [ModuleStatus] 的注释）：
+ *   · 框架服务是否连上 —— 证明 LSPosed 认可这个模块；
+ *   · 本次开机有没有收到 system_server 的注入信标 —— 证明钩子真的装上了。
+ *
+ * 两者都通才算真正生效。只有其一成立时给出可执行的下一步，
+ * 而不是笼统地显示"未激活"让人无从下手。
+ */
+@Composable
+private fun ModuleStatusCard(
+    module: ModuleStatus.Snapshot,
+    onRefresh: () -> Unit,
+    onOpenManager: () -> Unit,
+) {
+    val (title, detail, color) = when {
+        module.fullyActive -> Triple(
+            "✅ 已激活",
+            "system_server 已注入，后台读取放行与进程保活均已生效。" +
+                "框架：${module.framework.ifEmpty { "LSPosed" }} ${module.frameworkVersion}".trim() +
+                "（API ${module.apiVersion}）",
+            OK_GREEN,
+        )
+
+        module.hookAlive -> Triple(
+            "✅ 已注入（框架通道未连上）",
+            "本次开机确实注入了 system_server，功能是生效的；只是当前没连上框架服务，" +
+                "可能正在重启或刚更新过模块。不影响同步。",
+            OK_GREEN,
+        )
+
+        module.phase == ModuleStatus.Phase.ACTIVE -> Triple(
+            "⚠️ 模块被认出，但没注入系统框架",
+            "框架服务已连上（${module.framework.ifEmpty { "LSPosed" }} " +
+                "${module.frameworkVersion}），但本次开机没收到注入信标——" +
+                "说明作用域里没有勾「系统框架」，或勾了还没重启。" +
+                "当前作用域：${module.scope.joinToString().ifEmpty { "（空）" }}",
+            WARN_AMBER,
+        )
+
+        module.phase == ModuleStatus.Phase.NOT_ACTIVE -> Triple(
+            "❌ 未激活",
+            "连不上 LSPosed 框架服务：" +
+                (module.error.ifEmpty { "模块未启用或 LSPosed 未安装" }) +
+                "。请在管理器里启用模块、勾选「系统框架」，然后重启手机。",
+            WARN_RED,
+        )
+
+        else -> Triple("正在检测…", "正在查询 LSPosed 框架服务", Color.Unspecified)
+    }
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("模块状态", style = MaterialTheme.typography.bodyMedium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onRefresh) { Text("刷新") }
+                TextButton(onClick = onOpenManager) { Text("去设置") }
+            }
+        }
+        Text(
+            title,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurface
+            else color,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (module.beacon != null && module.hookAlive) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "钩子数量：${module.beacon.hooks}（0 表示该 ROM 改了实现，需适配）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

@@ -15,7 +15,7 @@ val keystoreProps = Properties().apply {
 
 android {
     namespace = "com.clipbridge.app"
-    compileSdk = 35
+    compileSdk = 36
 
     signingConfigs {
         if (keystoreProps.getProperty("storeFile") != null) {
@@ -30,8 +30,9 @@ android {
 
     defaultConfig {
         applicationId = "com.clipbridge.app"
-        // 24 = Android 7.0，WebSocket + TLS 的最低舒适区
-        minSdk = 24
+        // 26 = Android 8.0。libxposed service 库要求 minSdk 26；
+        // 2026 年 Android 7.x 已无实际装机，直接抬升。
+        minSdk = 26
         // targetSdk 保持 34，规避 Android 15 对前台服务(dataSync)的 6 小时时长上限
         targetSdk = 34
         // versionCode 必须单调递增，否则覆盖安装会被系统拒绝。
@@ -44,9 +45,16 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            // 关闭 minify：LSPosed 模块入口类靠 META-INF/xposed/java_init.list 按名反射加载，
-            // 一旦启用混淆必须补 proguard keep 规则，现阶段没有必要。
+            // 开启 minify 有两个原因：产物体积小是一方面，更关键的是 LSPosed
+            // fork 的 daemon 对模块 dex 预载有大小上限 —— 实测 dex 总量约 19MB
+            // 的模块会被静默跳过（不注入任何进程），10MB 以内的正常加载。
+            // 混淆后 dex 降到 ~10MB 以内，绕开该限制。
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             if (keystoreProps.getProperty("storeFile") != null) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -94,4 +102,11 @@ dependencies {
     // compileOnly：运行时由 LSPosed 框架提供该类，不能打进 APK，
     // 否则在没装 LSPosed 的机器上会因类冲突导致模块加载失败。
     compileOnly("io.github.libxposed:api:102.0.0")
+    // service 库：framework 托管的 IPC 通道（remote preferences），
+    // Hook（system_server）与 App 两端都用它收发剪贴板事件。
+    implementation("io.github.libxposed:service:101.0.0") {
+        // 该库的 POM 传递依赖 kotlin-stdlib 2.2，与项目 Kotlin 2.0.21 编译器冲突；
+        // 运行时用项目自带的 stdlib 即可。
+        exclude(group = "org.jetbrains.kotlin")
+    }
 }

@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.clipbridge.app.MainActivity
 import com.clipbridge.app.R
+import com.clipbridge.app.data.Prefs
 import com.clipbridge.app.data.StatusHolder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +59,18 @@ class SyncService : Service() {
         private const val NOTIF_ID = 1
         private const val HOLDER = "keepalive-service"
 
+        /**
+         * Hook（system_server）投递剪贴板内容用的 extra 名。
+         *
+         * 与 `ClipBridgeXposedModule.EXTRA_HOOK_CLIP` 是同一份约定，必须逐字一致。
+         * 这里刻意写字面量而不是互相引用：那个类要在 system_server 里被加载，
+         * 引过来会顺带把本 Service 及其通知相关的依赖链拉进系统进程，没有必要。
+         */
+        const val EXTRA_HOOK_CLIP = "com.clipbridge.app.extra.HOOK_CLIP"
+
+        /** Hook 开机信标（表示"本次开机已注入 system_server"） */
+        const val EXTRA_HOOK_BOOT = "com.clipbridge.app.extra.HOOK_BOOT"
+
         /** 服务当前是否活着。看门狗靠它判断"要不要拉一把"。 */
         @Volatile
         var running: Boolean = false
@@ -94,6 +107,7 @@ class SyncService : Service() {
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var stateObserver: Job? = null
+    private var pollJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -109,6 +123,21 @@ class SyncService : Service() {
 
         SyncEngine.acquire(this, HOLDER)
         observeConnectionState()
+
+        // Hook 投递过来的载荷。必须在 startForeground 之后处理：
+        // 这些 Intent 有可能来自 system_server 的 startForegroundService，
+        // 先把前台身份落实，再去干活。
+        dispatchHookPayload(intent)
+
+        // LSPosed 直读轮询：不依赖无障碍服务的第二条上行路径。
+        // 先取消旧 Job 再启动 —— START_STICKY 重建会重复走 onStartCommand，
+        // 用户在设置里切换开关后重新 start 服务也会走到这里，不能叠加两个轮询。
+        pollJob?.cancel()
+        pollJob = if (Prefs.isDirectPollEnabled(applicationContext)) {
+            ClipboardPoller.start(scope, applicationContext)
+        } else {
+            null
+        }
 
         // 无论现在连没连上，都把常规自检挂上 —— 这样即使之后进程被杀，
         // 闹钟也会把它叫回来，不必等到用户手动打开 App。
@@ -128,6 +157,24 @@ class SyncService : Service() {
      * 但部分 ROM 仍然会强杀进程，所以这里顺手预约一次几秒后的自检：
      * 进程真死了，闹钟会在系统层面把我们叫回来（闹钟不随进程消亡）。
      */
+    /**
+     * 处理 Hook 通过 Intent 送来的内容。
+     *
+     * 这条路径同时承担"传数据"和"拉起进程"两个职责 —— 进程不在时，
+     * system_server 这一次 `startService` 就会把它叫醒，醒来第一件事
+     * 就是这里的 `onStartCommand`，不需要任何广播。
+     */
+    private fun dispatchHookPayload(intent: Intent?) {
+        if (intent == null) return
+        intent.getStringExtra(EXTRA_HOOK_BOOT)?.let {
+            ModuleStatus.onBeacon(applicationContext, it)
+            StatusHolder.addDiag("✅ LSPosed Hook 已注入 system_server")
+        }
+        intent.getStringExtra(EXTRA_HOOK_CLIP)?.let {
+            HookIpc.handlePayload(applicationContext, it)
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         StatusHolder.addDiag("App 被划出最近任务，后台保护继续运行")

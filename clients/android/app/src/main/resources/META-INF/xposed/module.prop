@@ -1,4 +1,17 @@
+id=com.clipbridge.app
+name=ClipBridge
+version=v1.0.0
+versionCode=10000
+author=FairyXH
+description=跨端剪贴板同步：system_server 内按包名放行本应用的后台剪贴板读取与进程保活
 minApiVersion=102
 targetApiVersion=102
+# staticScope 必须是 false。
+#
+# 实测（LSPosed 2.2.2 / API 102 / ColorOS Android 15）：staticScope=true 时，
+# 管理器能显示模块已启用、作用域也正确解析出 system，但框架在 system_server
+# 构建注入清单时会把这个模块整个跳过 —— 日志里连一次加载尝试都没有，
+# lspctl 只看得出 "Static scope: yes" 这一处异常。改成 false 后正常注入。
+# 参考项目 ZhangSystemHook 同样是 false，作用域靠管理器里的勾选。
 staticScope=false
 exceptionMode=protective
