@@ -265,10 +265,13 @@ class ScreenshotWatcher(private val ctx: Context) {
             }
 
             val done = ScreenshotRelay.process(info.name, bytes, ClipOrigin.SCREENSHOT)
-            if (!done) {
-                StatusHolder.addDiag("❌ 截图处理未完成：${info.name}")
+            if (done) {
+                markHandled(key) // 上行成功（或确认无需上行）才是终态
+            } else {
+                // 未连接/上传失败：可重试失败 —— 不终态化，退避重试，
+                // 重连后自动补上（不漏图的关键）
+                scheduleRetry(uri, key)
             }
-            markHandled(key) // 全流程走完（无论上行成败）才是终态
         } catch (e: Exception) {
             StatusHolder.addDiag("截图处理异常：${e.message}")
             Log.w(TAG, "处理截图失败", e)

@@ -24,6 +24,16 @@ object ScreenshotRelay {
     /**
      * 处理一张已完整读入的截图。返回 true 表示完成上行（或确认无需上行）。
      */
+    /**
+     * 处理一张已完整读入的截图。
+     *
+     * 返回 true 表示"已上行/确认无需上行"（终态）；返回 false 表示
+     * **可重试的临时失败**（未连接/上传失败）——调用方不应把该截图
+     * 标记为已处理，应安排重试。
+     *
+     * 去重登记（HashCache/fingerprint）刻意放在**上传成功之后**：
+     * 若在上传前登记，断连时刻的截图会在重试时被去重挡掉，造成漏图。
+     */
     fun process(name: String, bytes: ByteArray, origin: String): Boolean {
         if (bytes.isEmpty()) return false
 
@@ -43,16 +53,15 @@ object ScreenshotRelay {
             return true
         }
 
-        HashCache.add(hash)
         StatusHolder.addDiag("发现新截图：$name（${bytes.size / 1024} KB）")
 
         if (!ClipClient.connected) {
-            StatusHolder.addDiag("❌ 截图未上传：未连接")
+            StatusHolder.addDiag("⏳ 截图暂存：未连接，将自动重试")
             return false
         }
         val resp = ClipClient.upload(bytes)
         if (resp == null) {
-            StatusHolder.addDiag("❌ 截图上传失败")
+            StatusHolder.addDiag("⏳ 截图上传失败，将自动重试")
             return false
         }
         val fileId = resp.optString("fileId")
@@ -70,9 +79,14 @@ object ScreenshotRelay {
             hash = hash,
             origin = origin,
         )
-        StatusHolder.addDiag(if (ok) "✅ 已上行截图：$name" else "❌ 截图上报失败（未连接）")
         if (ok) {
+            // 去重登记在上行成功之后 —— 保证重试路径不会被去重挡掉
+            HashCache.add(hash)
+            if (fp != null) HashCache.add("fp:$fp")
+            StatusHolder.addDiag("✅ 已上行截图：$name")
             StatusHolder.statusText.value = "已同步本机截图"
+        } else {
+            StatusHolder.addDiag("⏳ 截图上报未确认，将自动重试")
         }
         return ok
     }
