@@ -59,6 +59,7 @@ import com.clipbridge.app.service.ClipboardAccessibilityService
 import com.clipbridge.app.service.KeepAlive
 import com.clipbridge.app.service.ModuleStatus
 import com.clipbridge.app.service.RootClipboard
+import com.clipbridge.app.service.RootWatchdog
 import com.clipbridge.app.service.ScreenshotWatcher
 import com.clipbridge.app.service.SyncEngine
 import com.clipbridge.app.service.SyncService
@@ -233,6 +234,8 @@ private class AppState(val context: Context, val scope: CoroutineScope) {
         SyncEngine.disconnectAll()
         SyncService.stop(context)
         KeepAlive.cancelWatchdog(context)
+        // root 看门狗会自己检查 hasToken，但这里显式停掉更干净
+        RootWatchdog.stop()
 
         paired = false
         message = "已取消配对，现在可以修改上面的信息了"

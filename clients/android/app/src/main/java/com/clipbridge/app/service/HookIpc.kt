@@ -51,22 +51,32 @@ object HookIpc {
         runCatching {
             val o = JSONObject(json)
             val hash = o.optString("hash")
-            if (hash.isEmpty() || HashCache.contains(hash)) return
+            val src = o.optString("src").ifEmpty { "未知来源" }
+            Log.i(TAG, "收到 Hook 载荷：hash=${hash.take(12)}… size=${o.optInt("size")} src=$src")
+            if (hash.isEmpty() || HashCache.contains(hash)) {
+                Log.i(TAG, "直推去重跳过（已同步过）：src=$src")
+                return
+            }
 
             var text = o.optString("text")
 
             if (text.isEmpty()) {
-                text = ClipboardPoller.readText(appContext) ?: return
+                text = ClipboardPoller.readText(appContext) ?: run {
+                    Log.w(TAG, "载荷无正文且本机读取失败，放弃：src=$src")
+                    return
+                }
                 if (Hashing.sha256(text) != hash) {
-                    Log.i(TAG, "标记与当前剪贴板不符（已被覆盖），跳过")
+                    Log.i(TAG, "标记与当前剪贴板不符（已被覆盖），跳过：src=$src")
                     return
                 }
             }
 
             HashCache.add(hash)
             val ok = ClipClient.sendText(text, ClipOrigin.CLIPBOARD)
-            Log.i(TAG, "Hook 直推上行：${text.length} 字，成功=$ok")
-            StatusHolder.addDiag(if (ok) "✅ Hook 直推上行：${text.length} 字" else "❌ Hook 直推上行失败")
+            Log.i(TAG, "Hook 直推上行：${text.length} 字，成功=$ok，src=$src")
+            StatusHolder.addDiag(
+                if (ok) "✅ Hook 直推上行：${text.length} 字（$src）" else "❌ Hook 直推上行失败（$src）"
+            )
             StatusHolder.statusText.value =
                 if (ok) "已同步本机复制的内容" else "同步失败（未连接）"
         }.onFailure {

@@ -143,6 +143,11 @@ class SyncService : Service() {
         // 闹钟也会把它叫回来，不必等到用户手动打开 App。
         KeepAlive.scheduleWatchdog(this)
 
+        // Root 看门狗：独立于应用进程的 root shell 循环，覆盖冻结工具
+        // force-stop 与锁屏清理这两类常规手段救不回来的场景。
+        // ensureStarted 幂等且自带防重复，重复调用无副作用。
+        RootWatchdog.ensureStarted(applicationContext)
+
         // START_STICKY：被系统回收后请求重建（onStartCommand 会以 null intent 再来一次）。
         // 注意它对"用户在设置里强行停止"无效 —— 那之后任何东西都拉不起来。
         return START_STICKY

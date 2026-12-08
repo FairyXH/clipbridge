@@ -38,7 +38,7 @@ object SyncEngine {
 
     private const val TAG = "SyncEngine"
     private const val PING_INTERVAL_MS = 30_000L
-    private const val MAX_BACKOFF_SECONDS = 60
+    private const val MAX_BACKOFF_SECONDS = 30
 
     private val refCount = AtomicInteger(0)
     private val lock = Any()
@@ -190,15 +190,17 @@ object SyncEngine {
         }
     }
 
-    /** 指数退避重连：1s、2s、4s… 上限 60s，带 ±20% 抖动避免多设备同时冲击服务端 */
+    /** 指数退避重连：3s、6s、12s、24s… 上限 30s（抖动后仍不越界）。无限重试。 */
     private fun scheduleReconnect() {
         val s = scope ?: return
         synchronized(lock) {
             if (reconnectJob?.isActive == true) return
             reconnectJob = s.launch {
-                val seconds = (1 shl minOf(attempt, 6)).coerceAtMost(MAX_BACKOFF_SECONDS)
+                val seconds = (3 shl minOf(attempt, 4)).coerceAtMost(MAX_BACKOFF_SECONDS)
                 val jitter = (Math.random() * 0.4) - 0.2
-                val waitMs = ((seconds * 1000L) * (1 + jitter)).toLong().coerceAtLeast(1000L)
+                val waitMs = ((seconds * 1000L) * (1 + jitter))
+                    .toLong()
+                    .coerceIn(1000L, MAX_BACKOFF_SECONDS * 1000L)
 
                 attempt++
                 Log.i(TAG, "${waitMs / 1000}s 后重连（第 $attempt 次）")

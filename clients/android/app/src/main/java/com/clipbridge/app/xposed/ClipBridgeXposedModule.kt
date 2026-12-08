@@ -225,6 +225,7 @@ class ClipBridgeXposedModule : XposedModule() {
         hook(method).intercept { chain ->
             val caller = chain.getArg(1) as? String
             if (caller != null && caller in targetPackages) {
+                Log.i(TAG, "clipboard gate GRANT for $caller")
                 true
             } else {
                 chain.proceed()
@@ -300,6 +301,7 @@ class ClipBridgeXposedModule : XposedModule() {
             put("ts", System.currentTimeMillis())
             put("hash", hash)
             put("size", text.length)
+            put("src", describeWriter())
             if (inline) put("text", text)
         }.toString()
 
@@ -411,6 +413,17 @@ class ClipBridgeXposedModule : XposedModule() {
             Binder.restoreCallingIdentity(token)
         }
     }
+
+    /**
+     * 写入者归属：捕获点仍在原写入方的 Binder 身份下（clearCallingIdentity
+     * 在 deliver 里才做），此刻的 callingUid 就是真正写剪贴板的应用。
+     * 用于 App 端诊断显示"内容是谁写进来的"—— 分身/双开以 @u<userId> 区分。
+     */
+    private fun describeWriter(): String = runCatching {
+        val uid = Binder.getCallingUid()
+        val name = systemContext()?.packageManager?.getNameForUid(uid) ?: "uid$uid"
+        "$name@u${uid / 100000}"
+    }.getOrDefault("unknown")
 
     private fun systemContext(): Context? = runCatching {
         val at = Class.forName("android.app.ActivityThread")

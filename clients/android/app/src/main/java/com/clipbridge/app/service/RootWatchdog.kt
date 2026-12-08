@@ -1,0 +1,130 @@
+package com.clipbridge.app.service
+
+import android.content.Context
+import android.util.Log
+import com.clipbridge.app.data.Prefs
+import com.clipbridge.app.data.StatusHolder
+import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * **Root 进程看门狗**：一个由 root 拉起的独立 shell 循环，每 3 秒检查一次
+ * 本应用进程是否存活；不在就用 `am start-foreground-service` 拉回来。
+ *
+ * ## 为什么需要它
+ *
+ * 现有的保活手段（START_STICKY、看门狗闹钟、Hook 跳过进程清理）都在
+ * **应用进程内**或依赖系统组件配合，覆盖不了两类场景：
+ *
+ *   1. 冻结类工具（黑阈/冰箱）的批量 force-stop —— 包进入 stopped 状态后
+ *      `startService` 全部失效，闹钟和 Hook 都救不回来；
+ *   2. 锁屏期 ColorOS 的激进清理 —— 进程被杀后没有任何拉起动作。
+ *
+ * Root shell 独立于应用进程存活，应用死循环检查不受 stopped 状态影响：
+ * `am start-foreground-service` 以 root 身份执行可以带
+ * FLAG_INCLUDE_STOPPED_PACKAGES 语义拉起 stopped 包；实在拉不起服务时
+ * 退一步 `am start` 打开 MainActivity —— 显式启动 Activity 能清除
+ * stopped 状态，应用 onCreate 会照常把服务带起来。
+ *
+ * ## 生命周期
+ *
+ * 循环以独立 root 进程运行，**应用进程死亡后它继续活着**（这正是它的价值）。
+ * 停止方式是写一个标志文件：循环每轮检查到标志就自杀。这样无论进程怎么死、
+ * 谁来停，停止路径都只有一条且可靠。
+ *
+ * 防重复：循环启动时把自己的 pid 写进 pid 文件；再次调用 [ensureStarted]
+ * 时发现 pid 仍存活就不再起新循环。
+ */
+object RootWatchdog {
+
+    private const val TAG = "ClipBridgeRWD"
+
+    /** 停止标志与 pid 记录，放在 /data/local/tmp（root 可写、重启自然清理） */
+    private const val STOP_FLAG = "/data/local/tmp/.cb_wd_stop"
+    private const val PID_FILE = "/data/local/tmp/.cb_wd.pid"
+
+    /** 检查间隔，与"进程不在即拉起"的响应时间一致 */
+    private const val INTERVAL_SECONDS = 3
+
+    private val shellRef = AtomicReference<Process?>(null)
+
+    fun ensureStarted(ctx: Context) {
+        if (!Prefs.isBackgroundProtectEnabled(ctx)) return
+        if (!Prefs.hasToken(ctx)) return
+        if (shellRef.get()?.isAlive == true) return
+
+        // 已有旧循环在跑（应用重启过，shellRef 是空的但 root 循环还在）
+        val old = run("cat $PID_FILE 2>/dev/null")
+        if (old.second.isNotBlank()) {
+            val pid = old.second.trim().toIntOrNull()
+            if (pid != null && isPidAlive(pid)) {
+                Log.i(TAG, "root 看门狗已在运行（pid=$pid），不重复启动")
+                return
+            }
+        }
+
+        run("rm -f $STOP_FLAG")
+        val pkg = ctx.packageName
+        val script = buildString {
+            append("PKG=$pkg; ")
+            append("echo $$ > $PID_FILE; ")
+            append("while true; do ")
+            append("if [ -f $STOP_FLAG ]; then rm -f $STOP_FLAG $PID_FILE; exit 0; fi; ")
+            append("if ! pidof \$PKG >/dev/null 2>&1; then ")
+            append("am start-foreground-service --user 0 -n \$PKG/.service.SyncService >/dev/null 2>&1; ")
+            // 服务拉起失败（stopped 状态等）时退一步：显式开 Activity 清 stopped 标记
+            append("if ! pidof \$PKG >/dev/null 2>&1; then ")
+            append("am start --user 0 -n \$PKG/.MainActivity >/dev/null 2>&1; ")
+            append("fi; ")
+            append("fi; ")
+            append("sleep $INTERVAL_SECONDS; ")
+            append("done")
+        }
+
+        return try {
+            val p = ProcessBuilder("su", "-c", script)
+                .redirectErrorStream(true)
+                .start()
+            shellRef.set(p)
+            Log.i(TAG, "root 看门狗已启动（每 ${INTERVAL_SECONDS}s 巡检）")
+            StatusHolder.addDiag("✅ Root 看门狗已启动（每 ${INTERVAL_SECONDS}s 巡检拉活）")
+        } catch (e: Exception) {
+            Log.w(TAG, "root 看门狗启动失败：${e.javaClass.simpleName}", e)
+            StatusHolder.addDiag("⚠️ Root 看门狗启动失败：${e.message}")
+        }
+    }
+
+    /** 写停止标志；循环最多在下一轮（≤3s）内退出 */
+    fun stop() {
+        run("touch $STOP_FLAG")
+        shellRef.getAndSet(null)?.let { p ->
+            p.destroyForcibly() // 循环靠标志文件优雅退出，这里只是加速回收 su 前端
+        }
+        Log.i(TAG, "root 看门狗已请求停止")
+    }
+
+    /** 是否已有循环在跑（用于设置页展示） */
+    fun isRunning(): Boolean {
+        if (shellRef.get()?.isAlive == true) return true
+        val pid = run("cat $PID_FILE 2>/dev/null").second.trim().toIntOrNull() ?: return false
+        return isPidAlive(pid)
+    }
+
+    private fun isPidAlive(pid: Int): Boolean =
+        run("[ -d /proc/$pid ] && echo alive").second.contains("alive")
+
+    private fun run(command: String): Pair<Int, String> = try {
+        val p = ProcessBuilder("su", "-c", command)
+            .redirectErrorStream(true)
+            .start()
+        if (!p.waitFor(5, TimeUnit.SECONDS)) {
+            p.destroyForcibly()
+            -1 to ""
+        }
+        p.inputStream.bufferedReader().use { it.readText() }.let { p.exitValue() to it }
+    } catch (e: Exception) {
+        Log.w(TAG, "su 命令失败：${e.javaClass.simpleName}", e)
+        -1 to ""
+    }
+}

@@ -45,6 +45,14 @@ public sealed class SyncClient : IDisposable
 
     private int _reconnectAttempt;
 
+    /// <summary>
+    /// 最近一次从连接上收到任何数据（消息/帧）的时刻。
+    /// 心跳循环用它判断「半开连接」：TCP 对端悄悄消失时，发送不报错、
+    /// ReceiveAsync 永远阻塞，连接状态看似 Open 实已死亡 —— 只有靠
+    /// "多久没收到任何东西"才能发现。超过阈值就主动拆掉重连。
+    /// </summary>
+    private DateTime _lastReceiveUtc = DateTime.MinValue;
+
     public event Action<bool>? ConnectionChanged;
     public event Action<ClipPayload>? ClipReceived;
     public event Action<string>? StatusMessage;
@@ -276,13 +284,15 @@ public sealed class SyncClient : IDisposable
 
             if (ct.IsCancellationRequested) break;
 
-            // 指数退避重连，加抖动避免多设备同时冲击服务端
-            var delay = Math.Min(60, Math.Pow(2, Math.Min(_reconnectAttempt, 6)));
+            // 指数退避重连，加抖动避免多设备同时冲击服务端。
+            // 无限重连：3s 起步，每次失败 ×2，封顶 30s（抖动后仍不越界）。
+            var delay = Math.Min(30, 3 * Math.Pow(2, Math.Min(_reconnectAttempt, 4)));
             var jitter = Random.Shared.NextDouble() * 0.4 - 0.2;
-            var seconds = Math.Max(1, delay * (1 + jitter));
+            var seconds = Math.Max(1, Math.Min(30, delay * (1 + jitter)));
             _reconnectAttempt++;
 
             StatusMessage?.Invoke($"将在 {seconds:F0} 秒后重连…");
+            Log.Info($"连接中断，{seconds:F0} 秒后重连（第 {_reconnectAttempt} 次）");
             try { await Task.Delay(TimeSpan.FromSeconds(seconds), ct); }
             catch (OperationCanceledException) { break; }
         }
@@ -302,6 +312,7 @@ public sealed class SyncClient : IDisposable
 
         await ws.ConnectAsync(new Uri(WsUrl), ct);
         _ws = new ClientWebSocketCompat(ws);
+        _lastReceiveUtc = DateTime.UtcNow;
 
         _reconnectAttempt = 0;
         IsConnected = true;
@@ -337,6 +348,7 @@ public sealed class SyncClient : IDisposable
         while (!ct.IsCancellationRequested && ws.State == System.Net.WebSockets.WebSocketState.Open)
         {
             var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+            _lastReceiveUtc = DateTime.UtcNow;
 
             if (result.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
             {
@@ -473,12 +485,25 @@ public sealed class SyncClient : IDisposable
     /// <summary>心跳：30 秒一次。服务端也依赖它维持连接活性。</summary>
     private async Task HeartbeatLoopAsync(System.Net.WebSockets.ClientWebSocket ws, CancellationToken ct)
     {
+        // 半开连接判定阈值：3 个心跳周期没收到任何数据就视为连接已死。
+        // 服务端对 Ping 必回 Pong，正常情况下 30s 内必有数据；断网/NAT
+        // 超时等静默故障下 ReceiveAsync 会永远阻塞，只有这里能发现。
+        const int staleSeconds = 90;
         try
         {
             while (!ct.IsCancellationRequested && ws.State == System.Net.WebSockets.WebSocketState.Open)
             {
                 await Task.Delay(TimeSpan.FromSeconds(30), ct);
                 if (ws.State != System.Net.WebSockets.WebSocketState.Open) break;
+
+                // 半开检测：拆掉死连接，让外层 RunLoopAsync 走重连。
+                if (DateTime.UtcNow - _lastReceiveUtc > TimeSpan.FromSeconds(staleSeconds))
+                {
+                    Log.Warn($"超过 {staleSeconds}s 未收到任何数据，判定为半开连接，强制重连");
+                    StatusMessage?.Invoke("连接已静默中断，正在重连…");
+                    try { ws.Dispose(); } catch { }
+                    break;
+                }
 
                 try
                 {
