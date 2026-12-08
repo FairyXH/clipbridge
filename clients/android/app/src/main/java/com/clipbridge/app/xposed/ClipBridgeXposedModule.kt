@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
@@ -167,6 +167,13 @@ class ClipBridgeXposedModule : XposedModule() {
         keepAliveHooks = hookProcessKeepAlive(loader)
         screenshotHooks = hookScreenshotDetection(loader)
 
+        // 投递专用线程：绝不能在 ClipboardService 的 binder 线程里同步调
+        // startService —— 那会把原复制请求一起拖住。实测这台 ColorOS 上
+        // AMS 锁会被广播调度循环长时间持有（Osense 统计日志），同步等待
+        // 就成了 binder 线程级死等。后台线程排队等锁，原调用立即返回。
+        val deliveryThread = HandlerThread("ClipBridgeHookDeliver").apply { start() }
+        deliveryHandler = Handler(deliveryThread.looper)
+
         Log.i(
             TAG,
             "hooks installed: gate=$gateHooks write=$writeHooks keepAlive=$keepAliveHooks " +
@@ -296,17 +303,21 @@ class ClipBridgeXposedModule : XposedModule() {
             if (inline) put("text", text)
         }.toString()
 
-        val delivered = deliver(EXTRA_HOOK_CLIP, payload, force = false)
-        if (delivered && beaconPending.get()) {
-            // App 进程显然可启动了，顺手把还没送达的开机信标补上
-            deliverBeaconWithRetry()
+        // 投递异步化：binder 线程立即返回，微信/任意应用的复制不会被拖住。
+        //载荷与信标在投递线程上串行执行，lastServiceStartAt 等状态无需加锁。
+        deliveryHandler.post {
+            val delivered = deliver(EXTRA_HOOK_CLIP, payload, force = false)
+            if (delivered && beaconPending.get()) {
+                // App 进程显然可启动了，顺手把还没送达的开机信标补上
+                deliverBeaconWithRetry()
+            }
+            Log.i(
+                TAG,
+                "clip captured: ${text.length} 字 hash=${hash.take(12)}… " +
+                    (if (inline) "inline" else "marker-only(过大)") +
+                    ", delivered=$delivered"
+            )
         }
-        Log.i(
-            TAG,
-            "clip captured: ${text.length} 字 hash=${hash.take(12)}… " +
-                (if (inline) "inline" else "marker-only(过大)") +
-                ", delivered=$delivered"
-        )
     }
 
     /** 只认真正的文本条目；URI/图片条目走 App 原有的留档路径，不经直推 */
@@ -326,8 +337,8 @@ class ClipBridgeXposedModule : XposedModule() {
     /** 信标是否已送达。送达前随剪贴板捕获捎带重试 + 定时重试。 */
     private val beaconPending = java.util.concurrent.atomic.AtomicBoolean(true)
 
-    /** system_server 主线程 looper，用于信标重试的定时调度 */
-    private val mainHandler = Handler(Looper.getMainLooper())
+    /** 投递专用后台线程的 Handler —— 所有 startService 都在这里排队执行 */
+    private lateinit var deliveryHandler: Handler
 
     /**
      * 开机信标带重试投递。
@@ -336,6 +347,8 @@ class ClipBridgeXposedModule : XposedModule() {
      * 大概率失败；信标又是一次性事件，错过就会让 App 状态判定永远停在
      * "被认出但没注入"。所以失败后每 60 秒重投，直到送达 —— App 进程一旦
      * 可启动（解锁后），信标即刻补达。代价可忽略：一次 startService 尝试。
+     *
+     * 全程跑在投递线程上，不占用 system_server 主线程。
      */
     private fun deliverBeaconWithRetry() {
         if (!beaconPending.get()) return
@@ -345,7 +358,7 @@ class ClipBridgeXposedModule : XposedModule() {
             Log.i(TAG, "开机信标已送达 App")
         } else {
             Log.d(TAG, "开机信标暂不可达（设备锁定或服务暂不可启），60s 后重试")
-            mainHandler.postDelayed({ deliverBeaconWithRetry() }, 60_000L)
+            deliveryHandler.postDelayed({ deliverBeaconWithRetry() }, 60_000L)
         }
     }
 
