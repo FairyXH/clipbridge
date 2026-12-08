@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -125,8 +126,9 @@ class ScreenshotWatcher(private val ctx: Context) {
         val obs = object : ContentObserver(h) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 val target = uri ?: return
-                // 插入通知可能早于文件真正落盘，等一会儿再读，否则会拿到 0 字节
-                h.postDelayed({ handle(target) }, 800L)
+                // 立即响应：等待逻辑全部交给 handle 里的 pending 轮询
+                //（100ms 步进），不设固定延迟 —— 那是旧版最大的延迟来源。
+                h.post { handle(target) }
             }
         }
         ctx.contentResolver.registerContentObserver(
@@ -149,38 +151,37 @@ class ScreenshotWatcher(private val ctx: Context) {
     // ---------- 单个新图片 ----------
 
     /**
-     * 读文件，等到大小连续两次一致再返回。
+     * 等 IS_PENDING 清零后**一次读入**。
      *
-     * 两个前置问题都要等：
-     *   1. **IS_PENDING**：系统落库时该行先处于 pending 状态，只有写入方
-     *      （SystemUI）能读它，我们提前读会抛 SecurityException
-     *      （"Only owner is able to interact with pending item"）。等
-     *      pending 清零再读。
-     *   2. **写入未完成**：pending 清零后文件可能仍在增长，读太早会拿到
-     *      截断数据，截断版与完整版哈希不同会绕过 HashCache 去重，
-     *      同一张截图被上行两次。等到大小连续两次一致。
+     * 旧实现的两个延迟来源都已消除：
+     *   1. onChange 后固定等 800ms —— 已删，事件到达即刻开始处理；
+     *   2. 反复全量读文件比对大小 —— 每轮几百毫秒，累计可达 6 秒。
      *
-     * 这里最多等 6 秒（20 轮，pending 轮 300ms、稳定轮 150ms）。
+     * 现在的等待逻辑只查元数据（IS_PENDING 列），不读文件：
+     * MediaProvider 在 commit（pending→0）时保证文件已完整落盘，
+     * 所以 pending 清零后读到的必然是完整内容，无需再比对大小。
+     * 轮询步进 100ms，总预算 3s（覆盖 SystemUI 写大图的窗口）。
+     *
      * 跑在 HandlerThread 上，sleep 不卡 UI。
      */
     private fun readStableBytes(uri: Uri, name: String): ByteArray? {
-        var lastSize = -1
-        repeat(20) {
-            if (isPending(uri)) {
-                Thread.sleep(300)
-                return@repeat
+        val start = SystemClock.elapsedRealtime()
+        repeat(30) {
+            if (!isPending(uri)) {
+                val bytes = try {
+                    ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                } catch (e: SecurityException) {
+                    // pending 清零与可见性之间存在竞态，当轮未就绪
+                    null
+                }
+                if (bytes != null && bytes.isNotEmpty()) {
+                    Log.i(TAG, "截图就绪耗时 ${SystemClock.elapsedRealtime() - start}ms（${bytes.size / 1024}KB）")
+                    return bytes
+                }
             }
-            val bytes = try {
-                ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            } catch (e: SecurityException) {
-                // pending 清零与可见性之间存在竞态，读到就当还没就绪
-                null
-            }
-            if (bytes != null && bytes.isNotEmpty() && bytes.size == lastSize) return bytes
-            lastSize = bytes?.size ?: -1
-            Thread.sleep(150)
+            Thread.sleep(100)
         }
-        StatusHolder.addDiag("截图文件迟迟不稳定，已放弃：$name")
+        StatusHolder.addDiag("截图迟迟未就绪，已放弃：$name")
         return null
     }
 
