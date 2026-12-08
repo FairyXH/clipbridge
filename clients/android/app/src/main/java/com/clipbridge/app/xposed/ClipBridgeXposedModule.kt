@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.os.Binder
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
@@ -35,6 +37,12 @@ import org.json.JSONObject
  * 2. `ActivityManagerService#killPackageProcessesLSP` / `#killApplicationProcess`
  *      —— 包名/进程名恒为**参数 0**；命中本应用时跳过清理，返回安全默认值。
  *      刻意不碰 forceStopPackage：用户从设置「强行停止」与卸载流程都走它。
+ *
+ * 3. `ActivityRecord#reportScreenCaptured`（Android 14+ 截屏检测回调分发点）
+ *      —— system_server 在某窗口被截屏后经它通知该窗口注册的
+ *      `Activity.ScreenCaptureCallback`（受 DETECT_SCREEN_CAPTURE 权限保护）。
+ *      窗口不属于本应用时直接跳过，第三方拿不到"被截屏"事件；
+ *      截图本身照常落相册，本应用的 MediaStore 监听不受影响。
  *
  * 为什么不按 uid 匹配：system_server 里 uid → 包名要再查 PackageManager，
  * 而包名就是判定函数自己的入参；且 Binder 层的 callingPackage 会被
@@ -68,6 +76,10 @@ class ClipBridgeXposedModule : XposedModule() {
 
         /** 保活相关的进程清理入口（参数 0 是包名/进程名） */
         private val KILL_METHODS = setOf("killPackageProcessesLSP", "killApplicationProcess")
+
+        /** Android 14+ 截屏检测回调分发点（ActivityRecord 内 public 方法） */
+        private const val AMS_RECORD_CLASS = "com.android.server.wm.ActivityRecord"
+        private const val SCREENSHOT_REPORT_METHOD = "reportScreenCaptured"
 
         // ---------- Hook → App 的 Intent 约定 ----------
         // 必须与 SyncService.EXTRA_HOOK_CLIP / EXTRA_HOOK_BOOT 逐字一致。
@@ -125,6 +137,9 @@ class ClipBridgeXposedModule : XposedModule() {
     @Volatile
     private var keepAliveHooks = 0
 
+    @Volatile
+    private var screenshotHooks = 0
+
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         targetPackages = setOfNotNull(
             runCatching { getModuleApplicationInfo().packageName }.getOrNull()
@@ -150,15 +165,17 @@ class ClipBridgeXposedModule : XposedModule() {
         gateHooks = hookClipboardAccess(loader)
         writeHooks = hookClipboardWrites(loader)
         keepAliveHooks = hookProcessKeepAlive(loader)
+        screenshotHooks = hookScreenshotDetection(loader)
 
         Log.i(
             TAG,
-            "hooks installed: gate=$gateHooks write=$writeHooks keepAlive=$keepAliveHooks"
+            "hooks installed: gate=$gateHooks write=$writeHooks keepAlive=$keepAliveHooks " +
+                "screenshot=$screenshotHooks"
         )
 
         // 开机信标：让 App 侧能确认「本次开机 system_server 里确实装上了钩子」，
         // 而不只是「LSPosed 认得这个模块」。顺带把 App 进程拉起来。
-        deliver(EXTRA_HOOK_BOOT, buildBeacon(), force = true)
+        deliverBeaconWithRetry()
     }
 
     // ---------- 剪贴板：按包名放行读取 ----------
@@ -280,6 +297,10 @@ class ClipBridgeXposedModule : XposedModule() {
         }.toString()
 
         val delivered = deliver(EXTRA_HOOK_CLIP, payload, force = false)
+        if (delivered && beaconPending.get()) {
+            // App 进程显然可启动了，顺手把还没送达的开机信标补上
+            deliverBeaconWithRetry()
+        }
         Log.i(
             TAG,
             "clip captured: ${text.length} 字 hash=${hash.take(12)}… " +
@@ -298,9 +319,35 @@ class ClipBridgeXposedModule : XposedModule() {
 
     private fun buildBeacon(): String = JSONObject().apply {
         put("ts", System.currentTimeMillis())
-        put("hooks", gateHooks + writeHooks + keepAliveHooks)
+        put("hooks", gateHooks + writeHooks + keepAliveHooks + screenshotHooks)
         put("api", 102)
     }.toString()
+
+    /** 信标是否已送达。送达前随剪贴板捕获捎带重试 + 定时重试。 */
+    private val beaconPending = java.util.concurrent.atomic.AtomicBoolean(true)
+
+    /** system_server 主线程 looper，用于信标重试的定时调度 */
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * 开机信标带重试投递。
+     *
+     * 设备锁屏期间 Android 15 拒绝启动 dataSync 前台服务，开机那一次投递
+     * 大概率失败；信标又是一次性事件，错过就会让 App 状态判定永远停在
+     * "被认出但没注入"。所以失败后每 60 秒重投，直到送达 —— App 进程一旦
+     * 可启动（解锁后），信标即刻补达。代价可忽略：一次 startService 尝试。
+     */
+    private fun deliverBeaconWithRetry() {
+        if (!beaconPending.get()) return
+        val ok = deliver(EXTRA_HOOK_BOOT, buildBeacon(), force = true)
+        if (ok) {
+            beaconPending.set(false)
+            Log.i(TAG, "开机信标已送达 App")
+        } else {
+            Log.d(TAG, "开机信标暂不可达（设备锁定或服务暂不可启），60s 后重试")
+            mainHandler.postDelayed({ deliverBeaconWithRetry() }, 60_000L)
+        }
+    }
 
     /**
      * 用 system uid 从 system_server 拉起本应用的服务并投递载荷。
@@ -421,4 +468,59 @@ class ClipBridgeXposedModule : XposedModule() {
         java.lang.Double.TYPE -> 0.0
         else -> null
     }
+
+    // ---------- 截屏检测屏蔽 ----------
+
+    /**
+     * 拦 [SCREENSHOT_REPORT_METHOD]：窗口不属于本应用时跳过通知。
+     *
+     * 这是 Android 14+ 截屏检测（`Activity.ScreenCaptureCallback`）在
+     * system_server 侧的唯一分发点；跳过它，第三方应用的回调不会被触发，
+     * 而截屏本身（落相册、通知）不受影响。本应用自己的窗口照常放行。
+     *
+     * @return 实际挂上的重载数量
+     */
+    private fun hookScreenshotDetection(loader: ClassLoader): Int {
+        val type = runCatching { Class.forName(AMS_RECORD_CLASS, false, loader) }.getOrNull()
+        if (type == null) {
+            Log.w(TAG, "$AMS_RECORD_CLASS not found")
+            return 0
+        }
+        var hooked = 0
+        for (method in type.declaredMethods) {
+            if (method.name != SCREENSHOT_REPORT_METHOD) continue
+            val ok = runCatching {
+                method.isAccessible = true
+                hook(method).intercept { chain ->
+                    val pkg = chain.thisObject?.let { ownerPackage(it) }
+                    if (pkg != null && pkg in targetPackages) {
+                        chain.proceed()
+                    } else {
+                        Log.d(TAG, "suppress screenshot notification for ${pkg ?: "<unknown>"}")
+                        defaultValue(method.returnType)
+                    }
+                }
+                Log.i(TAG, "screenshot detection hooked ${method.name}()")
+                true
+            }.getOrElse {
+                Log.w(TAG, "screenshot hook failed ${method.name}", it)
+                false
+            }
+            if (ok) hooked++
+        }
+        if (hooked == 0) {
+            Log.w(TAG, "no $SCREENSHOT_REPORT_METHOD hooked —— 该 ROM 可能改了实现")
+        }
+        return hooked
+    }
+
+    /** 从 ActivityRecord 上取窗口所属包名（字段可见性随 ROM 有差异，两种取法都兜住） */
+    private fun ownerPackage(record: Any): String? = runCatching {
+        record.javaClass.getDeclaredField("packageName")
+            .apply { isAccessible = true }.get(record) as? String
+    }.recoverCatching {
+        val info = record.javaClass.getDeclaredField("info")
+            .apply { isAccessible = true }.get(record) as android.content.pm.ActivityInfo
+        info.packageName
+    }.getOrNull()
 }

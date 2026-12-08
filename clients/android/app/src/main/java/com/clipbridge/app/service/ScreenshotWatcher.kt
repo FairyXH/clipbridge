@@ -151,14 +151,31 @@ class ScreenshotWatcher(private val ctx: Context) {
     /**
      * 读文件，等到大小连续两次一致再返回。
      *
-     * 系统写相册不是原子的：读太早会拿到截断的数据，而截断版和完整版的哈希不同，
-     * HashCache 那道去重就失效了 —— 同一张截图会以两个不同的 hash 各上行一次。
-     * 这里最多等 8 轮 × 150ms。（跑在 HandlerThread 上，sleep 不卡 UI。）
+     * 两个前置问题都要等：
+     *   1. **IS_PENDING**：系统落库时该行先处于 pending 状态，只有写入方
+     *      （SystemUI）能读它，我们提前读会抛 SecurityException
+     *      （"Only owner is able to interact with pending item"）。等
+     *      pending 清零再读。
+     *   2. **写入未完成**：pending 清零后文件可能仍在增长，读太早会拿到
+     *      截断数据，截断版与完整版哈希不同会绕过 HashCache 去重，
+     *      同一张截图被上行两次。等到大小连续两次一致。
+     *
+     * 这里最多等 6 秒（20 轮，pending 轮 300ms、稳定轮 150ms）。
+     * 跑在 HandlerThread 上，sleep 不卡 UI。
      */
     private fun readStableBytes(uri: Uri, name: String): ByteArray? {
         var lastSize = -1
-        repeat(8) {
-            val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        repeat(20) {
+            if (isPending(uri)) {
+                Thread.sleep(300)
+                return@repeat
+            }
+            val bytes = try {
+                ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (e: SecurityException) {
+                // pending 清零与可见性之间存在竞态，读到就当还没就绪
+                null
+            }
             if (bytes != null && bytes.isNotEmpty() && bytes.size == lastSize) return bytes
             lastSize = bytes?.size ?: -1
             Thread.sleep(150)
@@ -166,6 +183,18 @@ class ScreenshotWatcher(private val ctx: Context) {
         StatusHolder.addDiag("截图文件迟迟不稳定，已放弃：$name")
         return null
     }
+
+    /**
+     * 该 MediaStore 条目是否仍处于 IS_PENDING。
+     *
+     * 行查不到（非 owner 时 pending 行可能被过滤）或查询失败时按"仍在
+     * pending"处理，交给外层继续等 —— 误判成"非 pending"才会真的出错。
+     */
+    private fun isPending(uri: Uri): Boolean = runCatching {
+        ctx.contentResolver.query(
+            uri, arrayOf(MediaStore.MediaColumns.IS_PENDING), null, null, null
+        )?.use { c -> c.moveToFirst() && (c.getInt(0) ?: 0) == 1 }
+    }.getOrNull() ?: true
 
     private fun handle(uri: Uri) {
         try {
