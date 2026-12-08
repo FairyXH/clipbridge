@@ -6,6 +6,7 @@ import android.content.Intent
 import android.util.Log
 import com.clipbridge.app.data.StatusHolder
 import com.clipbridge.app.service.KeepAlive
+import com.clipbridge.app.service.RootWatchdog
 
 /**
  * 开机自启 + 应用更新后自启。
@@ -26,7 +27,8 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED &&
-            action != Intent.ACTION_MY_PACKAGE_REPLACED
+            action != Intent.ACTION_MY_PACKAGE_REPLACED &&
+            action != ACTION_ROOT_WAKE
         ) {
             return
         }
@@ -36,6 +38,10 @@ class BootReceiver : BroadcastReceiver() {
             Log.i(TAG, "开机广播：未开启后台保护或尚未配对，跳过")
             return
         }
+
+        // Root 看门狗场景：广播本身只是"进程醒了"的信号，
+        // 拉起服务后立刻把看门狗也补上（进程可能刚重建）。
+        RootWatchdog.ensureStarted(ctx)
 
         val ok = KeepAlive.tryStartService(ctx, "boot")
         StatusHolder.addDiag(
@@ -48,5 +54,7 @@ class BootReceiver : BroadcastReceiver() {
 
     private companion object {
         const val TAG = "BootReceiver"
+        /** 与 RootWatchdog 约定的唤醒广播（root 侧 --include-stopped-packages 发送） */
+        const val ACTION_ROOT_WAKE = "com.clipbridge.app.action.ROOT_WAKE"
     }
 }

@@ -113,13 +113,17 @@
 
         <!-- ========== 开机自启 ==========
              BOOT_COMPLETED / MY_PACKAGE_REPLACED 都是受保护广播（仅系统可发），
-             所以这里 exported=true 是安全的，且能保证 OEM 定制 ROM 也能送达。 -->
+             所以这里 exported=true 是安全的，且能保证 OEM 定制 ROM 也能送达。
+             ROOT_WAKE 是 Root 看门狗的唤醒入口：stopped 状态下只有带
+             FLAG_INCLUDE_STOPPED_PACKAGES 的广播能到达本应用；
+             该广播只触发"拉起同步服务"这一个无害动作。 -->
         <receiver
             android:name=".receiver.BootReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="com.clipbridge.app.action.ROOT_WAKE" />
             </intent-filter>
         </receiver>
 

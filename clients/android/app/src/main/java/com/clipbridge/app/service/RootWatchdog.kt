@@ -64,18 +64,38 @@ object RootWatchdog {
             }
         }
 
+        ensureAccessibilityEnabled()
+
         run("rm -f $STOP_FLAG")
         val pkg = ctx.packageName
+        // 生成给 root shell 的脚本。注意转义规则：Kotlin 里
+        //   \$  →  字面 $（让运行时 shell 展开变量）
+        //   \"  →  字面 "
         val script = buildString {
             append("PKG=$pkg; ")
-            append("echo $$ > $PID_FILE; ")
+            append("SVC=\$PKG/.service.SyncService; ")
+            append("ACT=\$PKG/com.clipbridge.app.service.ClipboardAccessibilityService; ")
+            append("echo \$\$ > $PID_FILE; ")
             append("while true; do ")
             append("if [ -f $STOP_FLAG ]; then rm -f $STOP_FLAG $PID_FILE; exit 0; fi; ")
+
+            // 无障碍保持开启：ROM/清理工具可能把它关掉，每轮核对补写。
+            // settings put 以 root 身份执行等价于系统写 WRITE_SECURE_SETTINGS。
+            // 注意 settings get 未设置时返回字符串 "null"，不能拼进列表。
+            append("CUR=\$(settings get secure enabled_accessibility_services 2>/dev/null); ")
+            append("case \"\$CUR\" in *\"\$ACT\"*) ;; null|\"\") NEW=\$ACT ;; ")
+            append("*) NEW=\"\$CUR,\$ACT\" ;; esac; ")
+            append("settings put secure enabled_accessibility_services \"\$NEW\"; ")
+            append("settings put secure accessibility_enabled 1; ")
+
+            // 进程不在：先直拉服务；失败（stopped 状态等）退一步发唤醒广播，
+            // FLAG_INCLUDE_STOPPED_PACKAGES 能到达 stopped 包，
+            // BootReceiver 收到后把服务带起来。全程不弹任何界面。
             append("if ! pidof \$PKG >/dev/null 2>&1; then ")
-            append("am start-foreground-service --user 0 -n \$PKG/.service.SyncService >/dev/null 2>&1; ")
-            // 服务拉起失败（stopped 状态等）时退一步：显式开 Activity 清 stopped 标记
+            append("am start-foreground-service --user 0 -n \$SVC >/dev/null 2>&1; ")
             append("if ! pidof \$PKG >/dev/null 2>&1; then ")
-            append("am start --user 0 -n \$PKG/.MainActivity >/dev/null 2>&1; ")
+            append("am broadcast --user 0 -a com.clipbridge.app.action.ROOT_WAKE ")
+            append("-p \$PKG --include-stopped-packages >/dev/null 2>&1; ")
             append("fi; ")
             append("fi; ")
             append("sleep $INTERVAL_SECONDS; ")
@@ -93,6 +113,37 @@ object RootWatchdog {
             Log.w(TAG, "root 看门狗启动失败：${e.javaClass.simpleName}", e)
             StatusHolder.addDiag("⚠️ Root 看门狗启动失败：${e.message}")
         }
+    }
+
+    /**
+     * Root 自动开启无障碍服务。
+     *
+     * 为什么要它：同步的上行路径之一挂在无障碍服务上，而 ColorOS 的
+     * "清理/加速"喜欢把无障碍整体关掉（现象是 Binding services 里没有
+     * 本应用）。root 下两条 `settings put` 等价于用户在设置里手动打开，
+     * 且保留列表里已有的其他服务（追加而不是覆盖）。
+     *
+     * 幂等：已开启时直接返回，不产生任何写入。
+     */
+    private fun ensureAccessibilityEnabled() {
+        val comp = run("pm path com.clipbridge.app").second
+        if (comp.isBlank()) return
+        val component = "com.clipbridge.app/com.clipbridge.app.service.ClipboardAccessibilityService"
+        val cur = run("settings get secure enabled_accessibility_services").second.trim()
+        if (cur.contains(component)) {
+            // 服务在列表里但总开关可能被关，一并确保
+            val enabled = run("settings get secure accessibility_enabled").second.trim()
+            if (enabled != "1") {
+                run("settings put secure accessibility_enabled 1")
+                Log.i(TAG, "无障碍总开关已重新开启")
+            }
+            return
+        }
+        val newList = if (cur.isEmpty() || cur == "null") component else "$cur,$component"
+        run("settings put secure enabled_accessibility_services \"$newList\"")
+        run("settings put secure accessibility_enabled 1")
+        Log.i(TAG, "无障碍服务已通过 root 开启")
+        StatusHolder.addDiag("✅ Root 已自动开启无障碍服务")
     }
 
     /** 写停止标志；循环最多在下一轮（≤3s）内退出 */
