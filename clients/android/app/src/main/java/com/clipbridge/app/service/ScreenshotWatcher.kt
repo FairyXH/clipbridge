@@ -70,7 +70,17 @@ class ScreenshotWatcher(private val ctx: Context) {
 
     private var thread: HandlerThread? = null
     private var observer: ContentObserver? = null
+    private var handler: Handler? = null
     private var startedAtMs = 0L
+
+    /** 正在处理中的 URI：提交通知与超时重试可能并发到达，处理中的跳过 */
+    private val inFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** 每个 URI 的重试计数（等待超时后的退避重试，不是无上限） */
+    private val retryAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    /** 未就绪重试上限：1s→2s→4s→8s→16s→30s→30s→30s，约 2 分钟总窗口 */
+    private val MAX_READ_RETRIES = 8
 
     /**
      * 已经处理过的 MediaStore 条目。
@@ -93,6 +103,7 @@ class ScreenshotWatcher(private val ctx: Context) {
     private val handledLock = Any()
 
     private fun markHandled(uri: String): Boolean = synchronized(handledLock) {
+        retryAttempts.remove(uri)
         if (!handledUris.add(uri)) return false
         while (handledUris.size > MAX_HANDLED) {
             val oldest = handledUris.iterator()
@@ -102,6 +113,25 @@ class ScreenshotWatcher(private val ctx: Context) {
             }
         }
         true
+    }
+
+    /**
+     * 截图未就绪时的退避重试：1s→2s→4s→8s→16s→30s…封顶 30s，共
+     * [MAX_READ_RETRIES] 轮（约 2 分钟窗口）。期间系统的提交通知
+     * 也会触发 handle()（同 URI 并发由 inFlight 去重），两条路谁先
+     * 就绪谁先上传。重试耗尽才标记终态。
+     */
+    private fun scheduleRetry(uri: Uri, key: String) {
+        val h = handler ?: return
+        val n = retryAttempts.merge(key, 1, Int::plus) ?: 1
+        if (n > MAX_READ_RETRIES) {
+            StatusHolder.addDiag("截图多次重试仍不可读，放弃：$key")
+            markHandled(key)
+            return
+        }
+        val delayMs = (1000L shl (n - 1).coerceAtMost(5)).coerceAtMost(30_000L)
+        Log.i(TAG, "截图未就绪，${delayMs / 1000}s 后重试（第 $n 次）")
+        h.postDelayed({ handle(uri) }, delayMs)
     }
 
     private fun clearHandled() = synchronized(handledLock) {
@@ -123,6 +153,7 @@ class ScreenshotWatcher(private val ctx: Context) {
         startedAtMs = System.currentTimeMillis()
 
         val h = Handler(t.looper)
+        handler = h
         val obs = object : ContentObserver(h) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 val target = uri ?: return
@@ -135,6 +166,11 @@ class ScreenshotWatcher(private val ctx: Context) {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, obs
         )
         observer = obs
+
+        // 主通道已切换为 LSPosed SystemUI 钩子（文件保存完成即推 URI，
+        // 与截图目录无关）；本 MediaStore 监听保留作兜底（无 LSPosed 或
+        // 钩点失效时仍能上行）。
+
         StatusHolder.addDiag("✅ 截图监听已启动（只同步此后新拍的截图）")
         return true
     }
@@ -166,7 +202,9 @@ class ScreenshotWatcher(private val ctx: Context) {
      */
     private fun readStableBytes(uri: Uri, name: String): ByteArray? {
         val start = SystemClock.elapsedRealtime()
-        repeat(30) {
+        // 预算 30s（120 轮 × 250ms）：实测部分 ROM 的截图行会保持 pending
+        // 较久，3s 不够。等待期间只查元数据不读文件。
+        repeat(120) {
             if (!isPending(uri)) {
                 val bytes = try {
                     ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
@@ -179,9 +217,9 @@ class ScreenshotWatcher(private val ctx: Context) {
                     return bytes
                 }
             }
-            Thread.sleep(100)
+            Thread.sleep(250)
         }
-        StatusHolder.addDiag("截图迟迟未就绪，已放弃：$name")
+        StatusHolder.addDiag("截图等待超时（30s），转入重试：$name")
         return null
     }
 
@@ -198,73 +236,45 @@ class ScreenshotWatcher(private val ctx: Context) {
     }.getOrNull() ?: true
 
     private fun handle(uri: Uri) {
+        val key = uri.toString()
+        // 同一 URI 并发去重：提交通知与超时重试可能撞车，在处理中的直接跳过
+        if (!inFlight.add(key)) return
         try {
-            // 同一个条目只处理一次：见 handledUris 的说明
-            if (!markHandled(uri.toString())) return
-
-            val info = queryInfo(uri) ?: return
-            if (!info.looksLikeScreenshot) return
+            val info = queryInfo(uri)
+            if (info == null) {
+                // pending 行对非 owner 可能不可见 —— 还没就绪，不是终态
+                scheduleRetry(uri, key)
+                return
+            }
+            if (!info.looksLikeScreenshot) {
+                markHandled(key) // 终态：与本应用无关的图片
+                return
+            }
             // 只认比监听启动更晚的文件，避免把相册里的历史截图补发出去
-            if (info.addedAtMs < startedAtMs) return
+            if (info.addedAtMs < startedAtMs) {
+                markHandled(key) // 终态：历史内容
+                return
+            }
 
             val bytes = readStableBytes(uri, info.name)
             if (bytes == null || bytes.isEmpty()) {
-                StatusHolder.addDiag("截图读取失败或为空：${info.name}")
+                // 超时放弃 —— 刻意不 markHandled：等待系统提交通知
+                //（或下轮重试）再次进入，直到就绪或重试次数耗尽
+                scheduleRetry(uri, key)
                 return
             }
 
-            val hash = Hashing.sha256(bytes)
-            if (HashCache.contains(hash)) {
-                StatusHolder.addDiag("截图跳过（与刚同步过的相同）：${info.name}")
-                return
+            val done = ScreenshotRelay.process(info.name, bytes, ClipOrigin.SCREENSHOT)
+            if (!done) {
+                StatusHolder.addDiag("❌ 截图处理未完成：${info.name}")
             }
-
-            // 像素指纹去重：多台小米登录同一账号时，别的设备截的图会被小米云**压缩后**
-            // 同步到本机相册。字节 hash 挡不住（压缩后字节全变），文件名也还是
-            // Screenshot_xxx，会命中截图关键字 —— 只有对压缩鲁棒的 dHash 能识别出
-            // "这张图刚通过 ClipBridge 收到过"，从而跳过，否则形成回环、三端各多一份。
-            val fp = ImageFingerprint.dHash(bytes)
-            if (fp != null && HashCache.contains("fp:$fp")) {
-                StatusHolder.addDiag("截图跳过（与刚收到的图片相同，疑似云同步）：${info.name}")
-                Log.i(TAG, "云同步回环已阻断：${info.name} (fp=$fp)")
-                return
-            }
-
-            HashCache.add(hash)
-
-            StatusHolder.addDiag("发现新截图：${info.name}（${bytes.size / 1024} KB）")
-
-            if (!ClipClient.connected) {
-                StatusHolder.addDiag("❌ 截图未上传：未连接")
-                return
-            }
-            val resp = ClipClient.upload(bytes)
-            if (resp == null) {
-                StatusHolder.addDiag("❌ 截图上传失败")
-                return
-            }
-            val fileId = resp.optString("fileId")
-            val url = resp.optString("url")
-            if (fileId.isEmpty() || url.isEmpty()) {
-                StatusHolder.addDiag("❌ 上传响应缺少 fileId/url")
-                return
-            }
-
-            val ok = ClipClient.sendImage(
-                fileId = fileId,
-                url = url,
-                mime = info.mime.ifEmpty { "image/png" },
-                size = bytes.size.toLong(),
-                hash = hash,
-                origin = ClipOrigin.SCREENSHOT,
-            )
-            StatusHolder.addDiag(if (ok) "✅ 已上行截图：${info.name}" else "❌ 截图上报失败（未连接）")
-            if (ok) {
-                StatusHolder.statusText.value = "已同步本机截图"
-            }
+            markHandled(key) // 全流程走完（无论上行成败）才是终态
         } catch (e: Exception) {
             StatusHolder.addDiag("截图处理异常：${e.message}")
             Log.w(TAG, "处理截图失败", e)
+            scheduleRetry(uri, key)
+        } finally {
+            inFlight.remove(key)
         }
     }
 

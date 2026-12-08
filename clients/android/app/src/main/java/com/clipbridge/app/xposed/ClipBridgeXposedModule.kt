@@ -84,8 +84,11 @@ class ClipBridgeXposedModule : XposedModule() {
         // ---------- Hook → App 的 Intent 约定 ----------
         // 必须与 SyncService.EXTRA_HOOK_CLIP / EXTRA_HOOK_BOOT 逐字一致。
 
+        // Extra key name: "com.clipbridge.app.extra.SHOT_URI" — see SyncService.
+
         private const val EXTRA_HOOK_CLIP = "com.clipbridge.app.extra.HOOK_CLIP"
         private const val EXTRA_HOOK_BOOT = "com.clipbridge.app.extra.HOOK_BOOT"
+        private const val EXTRA_SHOT_URI = "com.clipbridge.app.extra.SHOT_URI"
 
         private const val SERVICE_CLASS_SUFFIX = ".service.SyncService"
 
@@ -183,6 +186,72 @@ class ClipBridgeXposedModule : XposedModule() {
         // 开机信标：让 App 侧能确认「本次开机 system_server 里确实装上了钩子」，
         // 而不只是「LSPosed 认得这个模块」。顺带把 App 进程拉起来。
         deliverBeaconWithRetry()
+    }
+
+    /** 已挂过钩子的包（systemui 只有一个进程，防重复安装） */
+    private val hookedPackages = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    /**
+     * SystemUI 进程内：Hook 截图导出完成点。
+     *
+     * 作用域加入 com.android.systemui 后，模块随 SystemUI 进程加载；
+     * 这里在导出完成瞬间拿到已提交的 MediaStore URI —— 不依赖目录、
+     * 不依赖 MediaStore 通知时序、不依赖 IS_PENDING 轮询，是最快路径。
+     *
+     * 钩点依据（JADX 反编译本机 SystemUI 确认）：
+     * `ImageExporter.export(...)` 返回 ListenableFuture，完成值
+     * `Result{uri,...}` 在 `publishEntry`（IS_PENDING→0）之后构造，
+     * 所以触发时文件必然已完整且可读。
+     */
+    override fun onPackageReady(
+        param: io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+    ) {
+        if (param.packageName != "com.android.systemui") return
+        if (!hookedPackages.add(param.packageName)) return
+        runCatching { hookScreenshotExport(param.classLoader) }
+            .onFailure { Log.w(TAG, "screenshot export hook failed", it) }
+    }
+
+    private fun hookScreenshotExport(loader: ClassLoader) {
+        val type = runCatching {
+            Class.forName("com.android.systemui.screenshot.ImageExporter", false, loader)
+        }.getOrNull() ?: run {
+            Log.w(TAG, "ImageExporter not found in this SystemUI")
+            return
+        }
+        var hooked = 0
+        for (method in type.declaredMethods) {
+            if (method.name != "export") continue
+            if (method.parameterTypes.firstOrNull() != java.util.concurrent.Executor::class.java) continue
+            runCatching {
+                method.isAccessible = true
+                hook(method).intercept { chain ->
+                    val future = chain.proceed() ?: return@intercept null
+                    // ListenableFuture 不在编译期类路径（SystemUI 运行时才有），
+                    // 全程反射挂完成回调：完成时 publishEntry 已执行，
+                    // URI 对应的行已提交可读。
+                    val listener = Runnable {
+                        runCatching {
+                            val result = future.javaClass
+                                .getMethod("get").invoke(future) ?: return@runCatching
+                            val uri = runCatching {
+                                result.javaClass.getMethod("getUri").invoke(result) as? android.net.Uri
+                            }.recoverCatching {
+                                result.javaClass.getField("uri").get(result) as? android.net.Uri
+                            }.getOrNull() ?: return@runCatching
+                            Log.i(TAG, "screenshot saved: $uri")
+                            deliver(EXTRA_SHOT_URI, uri.toString(), force = false)
+                        }.onFailure { Log.w(TAG, "screenshot push failed", it) }
+                    }
+                    future.javaClass
+                        .getMethod("addListener", Runnable::class.java, java.util.concurrent.Executor::class.java)
+                        .invoke(future, listener, Runnable::run)
+                    future
+                }
+                hooked++
+            }.onFailure { Log.w(TAG, "export hook failed ${method.name}", it) }
+        }
+        Log.i(TAG, "screenshot export hooked: $hooked overload(s)")
     }
 
     // ---------- 剪贴板：按包名放行读取 ----------

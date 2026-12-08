@@ -71,6 +71,12 @@ class SyncService : Service() {
         /** Hook 开机信标（表示"本次开机已注入 system_server"） */
         const val EXTRA_HOOK_BOOT = "com.clipbridge.app.extra.HOOK_BOOT"
 
+        /**
+         * SystemUI 钩子投递的截图 URI（content://media/...）。
+         * 行在钩子触发时已提交（publishEntry 已执行），直接可读。
+         */
+        const val EXTRA_SHOT_URI = "com.clipbridge.app.extra.SHOT_URI"
+
         /** 服务当前是否活着。看门狗靠它判断"要不要拉一把"。 */
         @Volatile
         var running: Boolean = false
@@ -177,6 +183,22 @@ class SyncService : Service() {
         }
         intent.getStringExtra(EXTRA_HOOK_CLIP)?.let {
             HookIpc.handlePayload(applicationContext, it)
+        }
+        intent.getStringExtra(EXTRA_SHOT_URI)?.let { raw ->
+            // SystemUI 钩子主通道：行已提交，直接读（READ_MEDIA_IMAGES 已授权）
+            val uri = android.net.Uri.parse(raw)
+            Thread {
+                val bytes = runCatching {
+                    contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val name = raw.substringAfterLast('/')
+                    Log.i("ClipBridgeShot", "钩子通道截图到达：$name（${bytes.size / 1024}KB）")
+                    ScreenshotRelay.process(name, bytes, com.clipbridge.app.data.ClipOrigin.SCREENSHOT)
+                } else {
+                    Log.w("ClipBridgeShot", "钩子通道读取失败：$raw")
+                }
+            }.start()
         }
     }
 
