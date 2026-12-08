@@ -80,13 +80,22 @@ object RootWatchdog {
             append("if [ -f $STOP_FLAG ]; then rm -f $STOP_FLAG $PID_FILE; exit 0; fi; ")
 
             // 无障碍保持开启：ROM/清理工具可能把它关掉，每轮核对补写。
-            // settings put 以 root 身份执行等价于系统写 WRITE_SECURE_SETTINGS。
-            // 注意 settings get 未设置时返回字符串 "null"，不能拼进列表。
+            //
+            // ⚠️ 两个血泪教训，改动前必读：
+            //   1. 列表分隔符是【冒号】，不是逗号。逗号会把相邻组件拼成一个
+            //      非法 ComponentName，AMS 解析失败整个列表被归一化丢弃，
+            //      全系统的无障碍服务跟着疯狂重绑。
+            //   2. settings put 即使值没变也会触发 AMS 重建全部绑定。
+            //      所以必须先比对，无变化时【零写入】—— 每轮盲写就是
+            //      每 3 秒重启一次全设备无障碍。
             append("CUR=\$(settings get secure enabled_accessibility_services 2>/dev/null); ")
-            append("case \"\$CUR\" in *\"\$ACT\"*) ;; null|\"\") NEW=\$ACT ;; ")
-            append("*) NEW=\"\$CUR,\$ACT\" ;; esac; ")
+            // 兼容修复：历史上误写入的逗号统一归一为冒号，"null" 视为空
+            append("CLEAN=\$(printf '%s' \"\$CUR\" | tr ',' ':' | sed -e 's/null//' -e 's/^://' -e 's/:\$//'); ")
+            append("case \":\$CLEAN:\" in *\":\$ACT:\"*) NEW=\$CLEAN ;; *) NEW=\$CLEAN:\$ACT ;; esac; ")
+            append("if [ \"\$NEW\" != \"\$CUR\" ]; then ")
             append("settings put secure enabled_accessibility_services \"\$NEW\"; ")
             append("settings put secure accessibility_enabled 1; ")
+            append("fi; ")
 
             // 进程不在：先直拉服务；失败（stopped 状态等）退一步发唤醒广播，
             // FLAG_INCLUDE_STOPPED_PACKAGES 能到达 stopped 包，
@@ -116,34 +125,45 @@ object RootWatchdog {
     }
 
     /**
-     * Root 自动开启无障碍服务。
+     * Root 自动开启无障碍服务（幂等，仅在缺失时写入）。
      *
      * 为什么要它：同步的上行路径之一挂在无障碍服务上，而 ColorOS 的
      * "清理/加速"喜欢把无障碍整体关掉（现象是 Binding services 里没有
-     * 本应用）。root 下两条 `settings put` 等价于用户在设置里手动打开，
-     * 且保留列表里已有的其他服务（追加而不是覆盖）。
+     * 本应用）。
      *
-     * 幂等：已开启时直接返回，不产生任何写入。
+     * ⚠️ 分隔符是【冒号】；逗号会拼出非法组件导致 AMS 丢弃整个列表。
+     * 写入前必须比对，无变化零写入 —— settings put 即使值相同也会
+     * 触发 AMS 重绑全部无障碍服务。
      */
     private fun ensureAccessibilityEnabled() {
-        val comp = run("pm path com.clipbridge.app").second
-        if (comp.isBlank()) return
         val component = "com.clipbridge.app/com.clipbridge.app.service.ClipboardAccessibilityService"
         val cur = run("settings get secure enabled_accessibility_services").second.trim()
-        if (cur.contains(component)) {
-            // 服务在列表里但总开关可能被关，一并确保
+        val clean = cur.replace(',', ':')
+            .removePrefix("null")
+            .trimStart(':')
+            .trimEnd(':')
+        val needsUpdate = when {
+            clean.split(':').contains(component) -> false
+            else -> true
+        }
+        val newList = when {
+            clean.isEmpty() -> component
+            needsUpdate -> "$clean:$component"
+            else -> clean
+        }
+        if (needsUpdate) {
+            run("settings put secure enabled_accessibility_services \"$newList\"")
+            run("settings put secure accessibility_enabled 1")
+            Log.i(TAG, "无障碍服务已通过 root 开启")
+            StatusHolder.addDiag("✅ Root 已自动开启无障碍服务")
+        } else {
+            // 列表里已有：总开关可能仍被关，单独核对
             val enabled = run("settings get secure accessibility_enabled").second.trim()
             if (enabled != "1") {
                 run("settings put secure accessibility_enabled 1")
                 Log.i(TAG, "无障碍总开关已重新开启")
             }
-            return
         }
-        val newList = if (cur.isEmpty() || cur == "null") component else "$cur,$component"
-        run("settings put secure enabled_accessibility_services \"$newList\"")
-        run("settings put secure accessibility_enabled 1")
-        Log.i(TAG, "无障碍服务已通过 root 开启")
-        StatusHolder.addDiag("✅ Root 已自动开启无障碍服务")
     }
 
     /** 写停止标志；循环最多在下一轮（≤3s）内退出 */
